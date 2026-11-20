@@ -4,7 +4,7 @@ import unittest
 import jax
 import jax.numpy as jnp
 
-from quadcoil.solvers.special.qp_form import (
+from quadcoil.solvers.special.socp_no_slack import (
     ConicProblem, canonicalize_qp, canonicalize_socp, orthant_cones,
 )
 from quadcoil.solvers.special.ipm_conic import (

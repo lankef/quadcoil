@@ -282,39 +282,23 @@ def solve_constrained_auglag_lbfgs(
         # outer_dg = dict_in['outer_dg']
         # outer_dh = dict_in['outer_dh']
         # f_k = dict_in['fin_f']
-        # This is the convergence condition (True when not converged yet)
+        # Continue while True.  outer_dx < xstop_outer is a hard stop
+        # (like maxiter): constraint residuals no longer keep the loop alive.
         if verbose>1:
             jax.debug.print(
                 'OUTER CONVERGENCE CRITERIA\n'\
                 '    (tot_niter == 0): {x1}\n'\
                 '    (tot_niter < maxiter): {x2}\n'\
                 '    (outer_dx >= xstop_outer): {x3}\n'\
-                '    (jnp.any(g_k >= ctol_outer) | jnp.any(jnp.abs(h_k) >= ctol_outer)): {x4}\n'\
-                '    (c_k <= c_k_safe): {x5}\n',
+                '    g/h residual (info only): {x4}\n',
                 x1 = (tot_niter == 0),
                 x2 = (tot_niter < maxiter),
                 x3 = (outer_dx >= xstop_outer),
                 x4 = (jnp.any(g_k >= ctol_outer) | jnp.any(jnp.abs(h_k) >= ctol_outer)),
-                x5 = (c_k <= c_k_safe),
             )
-        return(
-            (tot_niter == 0) | (
-                (tot_niter < maxiter) 
-                # & (outer_dx >= xstop_outer * x_norm)
-                & (
-                    # Continue iteration when dx is significant
-                    (outer_dx >= xstop_outer)
-                    # Or when constraint violation is sufficiently strong,
-                    # because sometimes the iteration terminates before 
-                    # c becomes large enough. However, when c_k exceeds 
-                    # our safe limit, to prevent endless outer iteration, 
-                    # disble the constraint checking.
-                    | (
-                        (jnp.any(g_k >= ctol_outer) | jnp.any(jnp.abs(h_k) >= ctol_outer)) 
-                        & (c_k <= c_k_safe)
-                    )
-                ) 
-            )
+        return (
+            (tot_niter == 0)
+            | ((tot_niter < maxiter) & (outer_dx >= xstop_outer))
         )
 
     # Recursion
@@ -509,6 +493,54 @@ def _print_max_blank(a):
 
 # ── KKT-based stationarity and adjoint ───────────────────────────────────
 
+def estimate_multipliers(x, f_obj, g_ineq, h_eq):
+    r'''
+    Estimate Lagrange multipliers at ``x`` for flat-x callables by
+    least-squares KKT stationarity:
+
+    .. math::
+
+        [J_g^T \mid J_h^T] \begin{bmatrix} \mu \\ \lambda
+        \end{bmatrix} \approx -\nabla_x f(x)
+
+    Parameters
+    ----------
+    x : ndarray, shape (n,)
+        Primal point (scaled/flattened).
+    f_obj, g_ineq, h_eq : Callable
+        ``f_obj(x) -> scalar``, ``g_ineq(x) -> (n_g,)``, ``h_eq(x) -> (n_h,)``.
+
+    Returns
+    -------
+    mu : ndarray, shape (n_g,)
+        Estimated inequality multipliers (not clipped).
+    lam : ndarray, shape (n_h,)
+        Estimated equality multipliers.
+    '''
+    grad_f = grad(f_obj)(x)
+    g0 = g_ineq(x)
+    h0 = h_eq(x)
+    n_g = g0.shape[0]
+    n_h = h0.shape[0]
+    n_x = x.shape[0]
+    if n_g + n_h == 0:
+        return (
+            jnp.zeros(0, dtype=x.dtype),
+            jnp.zeros(0, dtype=x.dtype),
+        )
+    cols = []
+    if n_g > 0:
+        cols.append(jacrev(g_ineq)(x).T)  # (n_x, n_g)
+    if n_h > 0:
+        cols.append(jacrev(h_eq)(x).T)    # (n_x, n_h)
+    A_T = jnp.concatenate(cols, axis=1) if len(cols) > 1 else cols[0]
+    # Guard empty-jacobian edge (should not happen when n_g+n_h>0).
+    if A_T.size == 0:
+        A_T = jnp.zeros((n_x, n_g + n_h), dtype=x.dtype)
+    z_all = jnp.linalg.lstsq(A_T, -grad_f)[0]
+    return z_all[:n_g], z_all[n_g:]
+
+
 def recover_multipliers(x_opt, y_flat, f_g_ineq_h_eq_from_y, unravel_y,
                         flat_x_to_dofs):
     r'''
@@ -544,13 +576,4 @@ def recover_multipliers(x_opt, y_flat, f_g_ineq_h_eq_from_y, unravel_y,
     f_scaled = lambda x: f_obj(flat_x_to_dofs(x))
     g_scaled = lambda x: g_ineq(flat_x_to_dofs(x))
     h_scaled = lambda x: h_eq(flat_x_to_dofs(x))
-
-    grad_f = grad(f_scaled)(x_opt)
-    J_g = jacrev(g_scaled)(x_opt)          # (n_g, n_x)
-    J_h = jacrev(h_scaled)(x_opt)          # (n_h, n_x)
-    A_T = jnp.concatenate([J_g.T, J_h.T], axis=1)  # (n_x, n_g + n_h)
-
-    z_all = jnp.linalg.lstsq(A_T, -grad_f)[0]
-
-    n_g = J_g.shape[0]
-    return z_all[:n_g], z_all[n_g:]
+    return estimate_multipliers(x_opt, f_scaled, g_scaled, h_scaled)

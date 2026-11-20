@@ -584,15 +584,16 @@ class _Quantity:
         # norm is the surface integral pf the aux variable.
 
         def _scaled_slack_f_impl(qp, dofs, unit, aux_argname=aux_argname, da_fn=da_fn):
-            # Because the aux vars are already
-            # scaled to O(1), no unit dependence is actually needed here.
+            # Linear cost on the epigraph slack t (constraints enforce
+            # t >= |f|, so t >= 0 at feasibility).  Do not use |t| —
+            # that would make the exact QP nonsmooth / mis-linearised.
             da = da_fn(qp)
             f_shape = eval_shape(func, qp, dofs).shape
             if auto_stellsym and qp.stellsym:
                 field = _expand_by_stellsym(dofs[aux_argname], f_shape)
             else:
                 field = dofs[aux_argname].reshape(f_shape)
-            integrand = jnp.broadcast_to(da, field.shape) * jnp.abs(field)
+            integrand = jnp.broadcast_to(da, field.shape) * field
             return jnp.sum(integrand) * qp.nfp
         
         def _scaled_approx_f_impl(qp, dofs, unit, smoothing_params, func=func, da_fn=da_fn):

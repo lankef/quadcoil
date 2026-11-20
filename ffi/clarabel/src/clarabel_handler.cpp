@@ -5,7 +5,7 @@
 // Outputs (f64):         x(n), y(p), z(m), s(m), info(5,)
 //
 // info = [pobj, dobj, status_code, iterations, solve_time]
-// status codes match CONIC_STATUS in quadcoil.solvers.special.qp_form.
+// status codes match CONIC_STATUS in quadcoil.solvers.special.socp_no_slack.
 
 #include "xla/ffi/api/ffi.h"
 

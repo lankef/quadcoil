@@ -63,9 +63,22 @@ class SpecialClassifyTest(unittest.TestCase):
             'socp',
         )
 
-    def test_non_quadratic_is_none(self):
-        self.assertIsNone(
-            classify_problem('f_max_Bnormal', ('f_B',), ('<=',))
+    def test_slack_objective_with_quadratic_is_socp(self):
+        # L∞ / L1 objectives are linear_slack; with a quadratic constraint → SOCP.
+        self.assertEqual(
+            classify_problem('f_max_Bnormal', ('f_B',), ('<=',)),
+            'socp',
+        )
+        self.assertEqual(
+            classify_problem('f_l1_Phi', ('f_B', 'f_max_Phi'), ('<=', '<=')),
+            'socp',
+        )
+
+    def test_slack_constraint_is_qp(self):
+        # Quadratic objective + linear_slack inequality → QP.
+        self.assertEqual(
+            classify_problem('f_K', ('f_max_Bnormal',), ('<=',)),
+            'qp',
         )
 
     def test_qp_detected(self):
@@ -96,9 +109,9 @@ class SpecialClassifyTest(unittest.TestCase):
         self.assertIsNone(
             classify_problem('f_K', ('K_theta', 'f_B'), ('>=', '>='))
         )
-        # Slack quantities stay on the generic path.
+        # Non-convex / unknown types stay on the generic path.
         self.assertIsNone(
-            classify_problem('f_K', ('f_max_Bnormal',), ('<=',))
+            classify_problem('f_K', ('f_max_force_cyl',), ('<=',))
         )
 
     def test_no_constraints_is_none(self):

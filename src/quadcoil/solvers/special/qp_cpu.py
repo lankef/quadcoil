@@ -17,7 +17,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
-from .qp_form import ConicProblem, CONIC_STATUS
+from .socp_no_slack import ConicProblem, CONIC_STATUS
 
 
 def clarabel_available():

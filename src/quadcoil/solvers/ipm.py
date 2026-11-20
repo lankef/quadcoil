@@ -93,6 +93,7 @@ def _cho_factor_with_retry(M, delta, delta_max, max_tries=4):
 
 DEFAULT_IPM_OPTIONS = {
     'tol_kkt': 1e-6,
+    'xstop': 1e-7,
     'tau': 0.995,
     'delta_init': 1e-6,
     'delta_min': 1e-10,
@@ -162,8 +163,10 @@ def solve_constrained_ipm(
     convex : bool
         When ``True``, starts with a smaller Hessian regularisation.
     solver_options : dict, optional
-        Recognised keys: ``tol_kkt``, ``tau``, ``delta_init``,
-        ``delta_min``, ``delta_max``, ``merit_nu``, ``armijo_c``, ``bt_max``.
+        Recognised keys: ``tol_kkt``, ``xstop`` (``‖Δx‖₂`` hard stop,
+        default ``1e-7``), ``tau``, ``delta_init``, ``delta_min``,
+        ``delta_max``, ``merit_nu``, ``armijo_c``, ``bt_max``.
+        Convergence if ``kkt_res < tol_kkt`` **or** ``‖Δx‖₂ < xstop``.
     verbose : int, optional, default=0
 
     Returns
@@ -177,6 +180,7 @@ def solve_constrained_ipm(
         opts.update(solver_options)
 
     tol_kkt = opts['tol_kkt']
+    xstop = opts['xstop']
     tau = opts['tau']
     delta_init = opts['delta_init'] if not convex else min(opts['delta_init'], 1e-8)
     delta_min = opts['delta_min']
@@ -431,15 +435,17 @@ def solve_constrained_ipm(
         z_new    = jnp.where(step_ok, z_new,    z)
         mu_b_new = jnp.where(step_ok, mu_b_new, mu_b)
 
-        # ── KKT check + cache derivatives for next iteration ─────────────
+        # ── KKT / Δx check + cache derivatives for next iteration ────────
         # F5: single g evaluation (no duplicated g_ineq calls).
         grad_f_new = grad(f_obj)(x_new)
         A_new      = g_jac(x_new)
         g_new      = g_ineq(x_new)
         res_sf, _, _ = kkt_residual(grad_f_new, A_new, g_new, s_new, z_new)
-        # F7: scale-aware convergence — max of relative residual and μ.
+        # F7: scale-aware KKT — max of relative residual and μ.
         kkt_res_new   = jnp.maximum(res_sf, mu_b_new)
-        converged_new = kkt_res_new < tol_kkt
+        dx_norm = jnp.linalg.norm(x_new - x)
+        # Δx stop only after a successful step (failed → x_new==x).
+        converged_new = (kkt_res_new < tol_kkt) | (step_ok & (dx_norm < xstop))
         # status: 0 solved, 5 numerical if step failed hard, else 4 (still iterating)
         status_new = jnp.where(
             converged_new, jnp.int32(0),

@@ -27,7 +27,8 @@ import jax
 import jax.numpy as jnp
 from jax.lax import while_loop
 
-from .qp_form import ConicProblem, CONIC_STATUS
+from .socp_no_slack import ConicProblem, CONIC_STATUS
+from .socp_slack import StructuredSlackProblem, densify_slack_problem
 
 
 DEFAULT_CONIC_OPTIONS = {
@@ -282,15 +283,32 @@ def _chol_solve_reg(M, rhs, delta, delta_max):
 
 def solve_conic_ipm(prob, cones, opts=None, verbose=0):
     r'''
-    Solve a dense QP or SOCP by Mehrotra PDIP.
+    Solve a dense or structured-slack QP/SOCP by Mehrotra PDIP.
 
-    Dispatches at trace time: orthant-only → :func:`_solve_qp`,
-    otherwise → :func:`_solve_socp`.
+    Dispatches at trace time:
+
+    - :class:`StructuredSlackProblem` + orthant → :func:`_solve_qp_slack`
+      (diagonal ``t``-elimination, no dense ``G_t``).
+    - :class:`StructuredSlackProblem` + SOC → densify, then SOCP branch.
+    - :class:`ConicProblem` orthant → :func:`_solve_qp`.
+    - :class:`ConicProblem` with SOC → :func:`_solve_socp`.
     '''
     options = {**DEFAULT_CONIC_OPTIONS}
     if opts is not None:
         options.update(opts)
     m, nu, has_soc = _cone_totals(cones)
+
+    if isinstance(prob, StructuredSlackProblem):
+        if prob.G_x.shape[0] != m:
+            raise ValueError(
+                f'Cone spec total dimension {m} != G_x.shape[0]={prob.G_x.shape[0]}'
+            )
+        if has_soc:
+            # Orthant-slack rows stay structured (diagonal t-elim);
+            # SOC blocks are dense in φ only (typical L1 + f_B).
+            return _solve_socp_slack(prob, cones, options, verbose, nu)
+        return _solve_qp_slack(prob, cones, options, verbose, nu)
+
     if prob.G.shape[0] != m:
         raise ValueError(
             f'Cone spec total dimension {m} != G.shape[0]={prob.G.shape[0]}'
@@ -298,6 +316,337 @@ def solve_conic_ipm(prob, cones, opts=None, verbose=0):
     if has_soc:
         return _solve_socp(prob, cones, options, verbose, nu)
     return _solve_qp(prob, cones, options, verbose, nu)
+
+
+def _Gx_plus_slack(prob, phi, t):
+    """Apply structured ``G x = G_x φ + coef ⊙ t[idx]``."""
+    out = prob.G_x @ phi
+    if prob.n_t == 0:
+        return out
+    idx = prob.slack_idx
+    safe = jnp.clip(idx, 0, prob.n_t - 1)
+    contrib = prob.slack_coef * t[safe]
+    return out + jnp.where(idx >= 0, contrib, 0.0)
+
+
+def _GT_times(prob, z):
+    """Apply structured ``Gᵀ z → (G_xᵀ z, scatter(coef⊙z))``."""
+    gtx = prob.G_x.T @ z
+    if prob.n_t == 0:
+        return gtx, jnp.zeros(0, dtype=z.dtype)
+    idx = prob.slack_idx
+    safe = jnp.clip(idx, 0, prob.n_t - 1)
+    weighted = jnp.where(idx >= 0, prob.slack_coef * z, 0.0)
+    gtt = jnp.zeros(prob.n_t, dtype=z.dtype).at[safe].add(weighted)
+    # Rows with idx < 0 must not pollute index 0 via clip.
+    # Zero their contribution by masking before scatter — already done.
+    # But clip maps -1 → 0, so masked weighted is 0: OK.
+    return gtx, gtt
+
+
+def _assemble_S_eff(prob, D):
+    r"""
+    Condensed Newton matrix on ``φ`` after eliminating diagonal ``t``.
+
+    With ``W = P_t + Cᵀ D C`` (elementwise) and cross term
+    ``U_j = Σ_{i: idx_i=j} D_i coef_i G_x[i]``,
+
+        S = P_xx + G_xᵀ D G_x − Uᵀ diag(1/W) U.
+    """
+    Gx = prob.G_x
+    S = prob.P_xx + (Gx * D[:, None]).T @ Gx
+    n_t = prob.n_t
+    if n_t == 0:
+        return S
+    idx = prob.slack_idx
+    safe = jnp.clip(idx, 0, n_t - 1)
+    w_row = jnp.where(idx >= 0, D * prob.slack_coef ** 2, 0.0)
+    W = prob.P_t + jnp.zeros(n_t, dtype=D.dtype).at[safe].add(w_row)
+    W = jnp.maximum(W, 1e-30)
+    # U[j, :] = Σ_i 1_{idx=i→j} (D_i coef_i) G_x[i, :]
+    scale = jnp.where(idx >= 0, D * prob.slack_coef, 0.0)
+    # Scatter-add rows of (scale[:,None] * Gx) into (n_t, n_phi).
+    U = jnp.zeros((n_t, Gx.shape[1]), dtype=Gx.dtype)
+    U = U.at[safe].add(scale[:, None] * Gx)
+    S = S - (U.T / W) @ U
+    return S
+
+
+def _solve_qp_slack(prob, cones, opts, verbose, nu):
+    r"""
+    Orthant Mehrotra PDIP with structured epigraph slacks.
+
+    Condenses the Newton system onto ``φ`` by eliminating ``t`` with a
+    diagonal Schur complement (``P_{tt}`` diagonal, one slack per row).
+    Ruiz equilibration is skipped to avoid densifying ``G_t``.
+    """
+    n_phi = int(prob.n_phi)
+    n_t = int(prob.n_t)
+    n = n_phi + n_t
+    m = prob.G_x.shape[0]
+    p = prob.A_x.shape[0]
+    tol = opts['tol']
+    tol_inacc = opts['tol_inaccurate']
+    maxiter = int(opts['maxiter'])
+    tau = opts['tau']
+    delta_init = opts['delta_init']
+    delta_max = opts['delta_max']
+
+    # Dense views for termination / reporting only (built once).
+    dense = densify_slack_problem(prob)
+    P, q, G, h, A, b = dense.P, dense.q, dense.G, dense.h, dense.A, dense.b
+
+    # ── Initialisation with D = I, condensed on φ ───────────────────────
+    D0 = jnp.ones(m, dtype=prob.P_xx.dtype)
+    S0 = _assemble_S_eff(prob, D0)
+    if p > 0:
+        S0 = S0 + prob.A_x.T @ prob.A_x
+    # RHS_φ = -q_x + G_xᵀ h  (t eliminated with D=I, ignoring q_t coupling
+    # through a zero initial dual).
+    gtx_h, _ = _GT_times(prob, h)
+    rhs0 = -prob.q_x + gtx_h
+    if p > 0:
+        rhs0 = rhs0 + prob.A_x.T @ prob.b
+    phi, _, _, _ = _chol_solve_reg(S0, rhs0, delta_init, delta_max)
+    # t ← max(0, …) from G_x φ + coef t ≈ h with large slack if needed.
+    Gphi = prob.G_x @ phi
+    if n_t > 0:
+        # Least-squares t from rows: coef_i t_{k_i} ≈ h_i - (G_x φ)_i
+        t = jnp.zeros(n_t, dtype=phi.dtype)
+        idx = prob.slack_idx
+        safe = jnp.clip(idx, 0, n_t - 1)
+        rhs_t = jnp.where(idx >= 0, h - Gphi, 0.0)
+        # coef usually -1 ⇒ t ≈ Gphi - h for those rows; average if many.
+        contrib = jnp.where(
+            idx >= 0,
+            rhs_t / jnp.where(jnp.abs(prob.slack_coef) > 1e-30, prob.slack_coef, 1.0),
+            0.0,
+        )
+        counts = jnp.zeros(n_t, dtype=phi.dtype).at[safe].add(
+            jnp.where(idx >= 0, 1.0, 0.0)
+        )
+        t = t.at[safe].add(contrib)
+        t = t / jnp.maximum(counts, 1.0)
+    else:
+        t = jnp.zeros(0, dtype=phi.dtype)
+    x = jnp.concatenate([phi, t])
+    s = h - _Gx_plus_slack(prob, phi, t)
+    z = -s
+    s = s + jnp.maximum(1.0 - jnp.min(s), 0.0)
+    z = z + jnp.maximum(1.0 - jnp.min(z), 0.0)
+    y = jnp.zeros(p, dtype=phi.dtype)
+
+    if verbose > 0:
+        jax.debug.print(
+            "QP-IPM-slack: n_phi={np}, n_t={nt}, m={m}, maxiter={mi}",
+            np=n_phi, nt=n_t, m=m, mi=maxiter,
+        )
+
+    init_state = {
+        'x': x, 's': s, 'z': z, 'y': y,
+        'delta': jnp.float64(delta_init),
+        'n_iter': jnp.int32(0),
+        'pres': jnp.float64(jnp.inf),
+        'dres': jnp.float64(jnp.inf),
+        'gap': jnp.float64(jnp.inf),
+        'pobj': jnp.float64(jnp.inf),
+        'status_code': jnp.int32(4),
+        'done': jnp.bool_(False),
+    }
+
+    def cont(state):
+        return (state['n_iter'] < maxiter) & (~state['done'])
+
+    def step(state):
+        x, s, z, y = state['x'], state['s'], state['z'], state['y']
+        delta = state['delta']
+        phi, t = x[:n_phi], x[n_phi:]
+
+        Gx = _Gx_plus_slack(prob, phi, t)
+        gtx, gtt = _GT_times(prob, z)
+        r_dual_x = prob.P_xx @ phi + prob.q_x + gtx
+        r_dual_t = (prob.P_t * t + prob.q_t + gtt) if n_t > 0 else jnp.zeros(0)
+        if p > 0:
+            r_dual_x = r_dual_x + prob.A_x.T @ y
+            if n_t > 0:
+                r_dual_t = r_dual_t + prob.A_t.T @ y
+        r_prim = Gx + s - h
+        r_eq = (prob.A_x @ phi + (prob.A_t @ t if n_t > 0 else 0.0) - b) if p > 0 else jnp.zeros(0)
+        mu = jnp.dot(s, z) / m
+        D = z / s
+
+        S = _assemble_S_eff(prob, D)
+        # Newton RHS (same cancellation as the dense branch):
+        #   RHS = -(P x + q) - Gᵀ (D r_prim)
+        # so the Gᵀ z piece of r_dual does not appear.  Then eliminate Δt
+        # with the diagonal Schur W = P_t + Cᵀ D C.
+        idx = prob.slack_idx
+        safe = jnp.clip(idx, 0, max(n_t - 1, 0))
+        Dr = D * r_prim
+        gtx_Dr, gtt_Dr = _GT_times(prob, Dr)
+        rhs_phi = -(prob.P_xx @ phi + prob.q_x) - gtx_Dr
+        if p > 0:
+            rhs_phi = rhs_phi - prob.A_x.T @ y
+        if n_t > 0:
+            w_row = jnp.where(idx >= 0, D * prob.slack_coef ** 2, 0.0)
+            W = jnp.maximum(
+                prob.P_t + jnp.zeros(n_t, dtype=D.dtype).at[safe].add(w_row),
+                1e-30,
+            )
+            rhs_t = -(prob.P_t * t + prob.q_t) - gtt_Dr
+            if p > 0:
+                rhs_t = rhs_t - prob.A_t.T @ y
+            # M_xt = G_xᵀ D C = Uᵀ,  RHS_φ_eff = RHS_φ - Uᵀ W^{-1} RHS_t
+            scale = jnp.where(idx >= 0, D * prob.slack_coef, 0.0)
+            U = jnp.zeros((n_t, n_phi), dtype=phi.dtype)
+            U = U.at[safe].add(scale[:, None] * prob.G_x)
+            rhs_phi = rhs_phi - U.T @ (rhs_t / W)
+
+        if p == 0:
+            dphi, c_fac, d_used, ok = _chol_solve_reg(S, rhs_phi, delta, delta_max)
+
+            def solve_corr(rhs):
+                return jax.scipy.linalg.cho_solve((c_fac, True), rhs)
+        else:
+            _, c_fac, d_used, ok = _chol_solve_reg(S, rhs_phi, delta, delta_max)
+            AM = jax.scipy.linalg.cho_solve((c_fac, True), prob.A_x.T).T
+            Sch = AM @ prob.A_x + 1e-12 * jnp.eye(p, dtype=phi.dtype)
+            S_c = jnp.linalg.cholesky(Sch)
+            dy_aff = jax.scipy.linalg.cho_solve((S_c, True), AM @ rhs_phi + r_eq)
+            dphi = jax.scipy.linalg.cho_solve((c_fac, True), rhs_phi - prob.A_x.T @ dy_aff)
+
+            def solve_corr(rhs):
+                dy = jax.scipy.linalg.cho_solve((S_c, True), AM @ rhs + r_eq)
+                return jax.scipy.linalg.cho_solve((c_fac, True), rhs - prob.A_x.T @ dy)
+
+        # Recover Δt from W Δt = rhs_t - U Δφ
+        if n_t > 0:
+            dt_aff = (rhs_t - U @ dphi) / W
+        else:
+            dt_aff = jnp.zeros(0, dtype=phi.dtype)
+            U = jnp.zeros((0, n_phi), dtype=phi.dtype)
+            W = jnp.zeros(0, dtype=phi.dtype)
+            rhs_t = jnp.zeros(0, dtype=phi.dtype)
+        ds_aff = -(r_prim + _Gx_plus_slack(prob, dphi, dt_aff))
+        dz_aff = -z - D * ds_aff
+
+        a_aff = jnp.minimum(
+            _fraction_to_boundary_nn(s, ds_aff, tau),
+            _fraction_to_boundary_nn(z, dz_aff, tau),
+        )
+        mu_aff = jnp.dot(s + a_aff * ds_aff, z + a_aff * dz_aff) / m
+        sigma = jnp.clip((mu_aff / (mu + 1e-30)) ** 3, 0.0, 1.0)
+
+        cross = ds_aff * dz_aff
+        cent = (sigma * mu - cross) / s
+        # Corrector (same as dense): Gᵀ (D r_prim + cent).
+        Dr_c = D * r_prim + cent
+        gtx_c, gtt_c = _GT_times(prob, Dr_c)
+        rhs_c = -(prob.P_xx @ phi + prob.q_x) - gtx_c
+        if p > 0:
+            rhs_c = rhs_c - prob.A_x.T @ y
+        if n_t > 0:
+            rhs_t_c = -(prob.P_t * t + prob.q_t) - gtt_c
+            if p > 0:
+                rhs_t_c = rhs_t_c - prob.A_t.T @ y
+            rhs_c = rhs_c - U.T @ (rhs_t_c / W)
+            dphi = solve_corr(rhs_c)
+            dt = (rhs_t_c - U @ dphi) / W
+        else:
+            dphi = solve_corr(rhs_c)
+            dt = jnp.zeros(0, dtype=phi.dtype)
+        dx = jnp.concatenate([dphi, dt])
+        if p > 0:
+            dy = jax.scipy.linalg.cho_solve(
+                (S_c, True), AM @ rhs_c + r_eq,
+            )
+        else:
+            dy = jnp.zeros(0, dtype=phi.dtype)
+
+        ds = -(r_prim + _Gx_plus_slack(prob, dphi, dt))
+        dz = cent - D * ds - z
+
+        eta = jnp.minimum(jnp.maximum(0.99, 1.0 - mu), 0.99)
+        a_p = _fraction_to_boundary_nn(s, ds, tau)
+        a_d = _fraction_to_boundary_nn(z, dz, tau)
+        alpha = jnp.minimum(1.0, eta * jnp.minimum(a_p, a_d))
+
+        x_new = x + alpha * dx
+        s_new = jnp.maximum(s + alpha * ds, 1e-300)
+        z_new = jnp.maximum(z + alpha * dz, 1e-300)
+        y_new = y + alpha * dy if p > 0 else y
+
+        step_ok = (
+            jnp.isfinite(x_new).all()
+            & jnp.isfinite(s_new).all()
+            & jnp.isfinite(z_new).all()
+            & ok
+        )
+        x_new = jnp.where(step_ok, x_new, x)
+        s_new = jnp.where(step_ok, s_new, s)
+        z_new = jnp.where(step_ok, z_new, z)
+        y_new = jnp.where(step_ok, y_new, y)
+        delta_new = jnp.where(
+            ~ok,
+            jnp.minimum(jnp.maximum(d_used * 10.0, 1e-8), delta_max),
+            jnp.maximum(d_used / 3.0, 1e-12),
+        )
+
+        pres, dres, gap, pobj, solved, inaccurate, cert_p, cert_d = _termination(
+            P, q, G, h, A, b, x_new, s_new, z_new, y_new, tol, tol_inacc,
+        )
+        status = jnp.where(
+            solved, jnp.int32(0),
+            jnp.where(
+                cert_p, jnp.int32(2),
+                jnp.where(
+                    cert_d, jnp.int32(3),
+                    jnp.where(~step_ok, jnp.int32(5), jnp.int32(4)),
+                ),
+            ),
+        )
+        done = (status == 0) | (status == 2) | (status == 3) | (status == 5)
+        return {
+            'x': x_new, 's': s_new, 'z': z_new, 'y': y_new,
+            'delta': delta_new,
+            'n_iter': state['n_iter'] + 1,
+            'pres': pres, 'dres': dres, 'gap': gap, 'pobj': pobj,
+            'status_code': status,
+            'done': done,
+        }
+
+    final = while_loop(cont, step, init_state)
+    x_out = final['x']
+    pobj_out = 0.5 * jnp.dot(x_out, P @ x_out) + jnp.dot(q, x_out)
+    status = final['status_code']
+    inaccurate = (
+        (final['pres'] < tol_inacc)
+        & (final['dres'] < tol_inacc)
+        & (final['gap'] < tol_inacc)
+    )
+    status = jnp.where((status == 4) & inaccurate, jnp.int32(1), status)
+
+    if verbose > 0:
+        jax.debug.print(
+            "QP-IPM-slack DONE: iters={it} status={st} pres={p:.2e}",
+            it=final['n_iter'], st=status, p=final['pres'],
+        )
+
+    return {
+        'fin_x': x_out,
+        'fin_s': final['s'],
+        'fin_z': final['z'],
+        'fin_y': final['y'],
+        'fin_f': pobj_out,
+        'fin_g': G @ x_out - h,
+        'fin_h': jnp.zeros(0, dtype=x_out.dtype) if p == 0 else (A @ x_out - b),
+        'status_code': status,
+        'niter': final['n_iter'],
+        'pres': final['pres'],
+        'dres': final['dres'],
+        'gap': final['gap'],
+        'pobj': pobj_out,
+    }
 
 
 # ── QP branch ────────────────────────────────────────────────────────────
@@ -1152,6 +1501,406 @@ def _solve_socp(prob, cones, opts, verbose, nu):
         'fin_f': pobj_out,
         'fin_g': prob.G @ x_out - prob.h,
         'fin_h': jnp.zeros(0, dtype=x_out.dtype) if p == 0 else (prob.A @ x_out - prob.b),
+        'status_code': status,
+        'niter': final['n_iter'],
+        'pres': final['pres'],
+        'dres': final['dres'],
+        'gap': final['gap'],
+        'pobj': pobj_out,
+    }
+
+
+def _solve_socp_slack(prob, cones, opts, verbose, nu):
+    r"""
+    Product-cone Mehrotra PDIP with structured epigraph slacks.
+
+    Orthant rows keep ``G_x``, ``slack_idx``, ``slack_coef`` and eliminate
+    diagonal ``t`` exactly as in :func:`_solve_qp_slack`.  SOC rows are
+    assumed to depend on ``φ`` only (the common ``f_B`` / rotated-SOC
+    rewrite); their NT contribution is added to the condensed ``φ``
+    Hessian.  Dense ``G`` is built once for termination only.
+    """
+    n_phi = int(prob.n_phi)
+    n_t = int(prob.n_t)
+    n = n_phi + n_t
+    m = prob.G_x.shape[0]
+    p = prob.A_x.shape[0]
+    tol = opts['tol']
+    tol_inacc = opts['tol_inaccurate']
+    maxiter = int(opts['maxiter'])
+    tau = opts['tau']
+    delta_init = opts['delta_init']
+    delta_max = opts['delta_max']
+
+    # Split G_x into orthant / SOC blocks from the static cone layout.
+    m_l = 0
+    for block in cones:
+        if block[0] == 'l':
+            m_l = int(block[1])
+            break
+    G_x_l = prob.G_x[:m_l]
+    idx_l = prob.slack_idx[:m_l]
+    coef_l = prob.slack_coef[:m_l]
+    G_x_q = prob.G_x[m_l:]
+    h_l = prob.h[:m_l]
+    h_q = prob.h[m_l:]
+
+    dense = densify_slack_problem(prob)
+    P, q, G, h, A, b = dense.P, dense.q, dense.G, dense.h, dense.A, dense.b
+
+    # ── Init with D=I on orthant + G_qᵀ G_q on SOC, t-elim on φ ─────────
+    D0 = jnp.ones(m_l, dtype=prob.P_xx.dtype) if m_l > 0 else jnp.zeros(0)
+    # Orthant-only view for diagonal t-elimination helpers.
+    orth = StructuredSlackProblem(
+        P_xx=prob.P_xx, q_x=prob.q_x, P_t=prob.P_t, q_t=prob.q_t,
+        G_x=G_x_l, slack_idx=idx_l, slack_coef=coef_l, h=h_l,
+        A_x=prob.A_x, A_t=prob.A_t, b=prob.b,
+        n_phi=n_phi, n_t=n_t,
+    )
+
+    S0 = _assemble_S_eff(orth, D0) if m_l > 0 else prob.P_xx.copy()
+    if G_x_q.shape[0] > 0:
+        S0 = S0 + G_x_q.T @ G_x_q
+    if p > 0:
+        S0 = S0 + prob.A_x.T @ prob.A_x
+    gtx_h = G_x_l.T @ h_l if m_l > 0 else jnp.zeros(n_phi, dtype=prob.P_xx.dtype)
+    if G_x_q.shape[0] > 0:
+        gtx_h = gtx_h + G_x_q.T @ h_q
+    rhs0 = -prob.q_x + gtx_h
+    if p > 0:
+        rhs0 = rhs0 + prob.A_x.T @ prob.b
+    phi, _, _, _ = _chol_solve_reg(S0, rhs0, delta_init, delta_max)
+
+    if n_t > 0 and m_l > 0:
+        Gphi = G_x_l @ phi
+        t = jnp.zeros(n_t, dtype=phi.dtype)
+        safe = jnp.clip(idx_l, 0, n_t - 1)
+        rhs_t = jnp.where(idx_l >= 0, h_l - Gphi, 0.0)
+        contrib = jnp.where(
+            idx_l >= 0,
+            rhs_t / jnp.where(jnp.abs(coef_l) > 1e-30, coef_l, 1.0),
+            0.0,
+        )
+        counts = jnp.zeros(n_t, dtype=phi.dtype).at[safe].add(
+            jnp.where(idx_l >= 0, 1.0, 0.0)
+        )
+        t = t.at[safe].add(contrib)
+        t = t / jnp.maximum(counts, 1.0)
+    else:
+        t = jnp.zeros(n_t, dtype=phi.dtype)
+
+    x = jnp.concatenate([phi, t])
+    s = h - _Gx_plus_slack(prob, phi, t)
+    z = -s
+    # Interior shift: orthant + SOC.
+    s_l, z_l, soc_batches = _unpack_cones(cones, s, z)
+    if s_l is not None:
+        s = s.at[:m_l].add(jnp.maximum(1.0 - jnp.min(s_l), 0.0))
+        z = z.at[:m_l].add(jnp.maximum(1.0 - jnp.min(z_l), 0.0))
+    for s_q, z_q, start, dim, count in soc_batches:
+        s_q = s[start:start + dim * count].reshape(count, dim)
+        z_q = z[start:start + dim * count].reshape(count, dim)
+        sh_s = jnp.maximum(1.0 - jnp.min(_soc_min_eig(s_q)), 0.0)
+        sh_z = jnp.maximum(1.0 - jnp.min(_soc_min_eig(z_q)), 0.0)
+        e = jnp.zeros((count, dim)).at[:, 0].set(1.0)
+        s = s.at[start:start + dim * count].set((s_q + sh_s * e).ravel())
+        z = z.at[start:start + dim * count].set((z_q + sh_z * e).ravel())
+    y = jnp.zeros(p, dtype=phi.dtype)
+
+    if verbose > 0:
+        jax.debug.print(
+            "SOCP-IPM-slack: n_phi={np}, n_t={nt}, m_l={ml}, maxiter={mi}",
+            np=n_phi, nt=n_t, ml=m_l, mi=maxiter,
+        )
+
+    init_state = {
+        'x': x, 's': s, 'z': z, 'y': y,
+        'delta': jnp.float64(delta_init),
+        'n_iter': jnp.int32(0),
+        'pres': jnp.float64(jnp.inf),
+        'dres': jnp.float64(jnp.inf),
+        'gap': jnp.float64(jnp.inf),
+        'pobj': jnp.float64(jnp.inf),
+        'status_code': jnp.int32(4),
+        'done': jnp.bool_(False),
+    }
+
+    def cont(state):
+        return (state['n_iter'] < maxiter) & (~state['done'])
+
+    def step(state):
+        x, s, z, y = state['x'], state['s'], state['z'], state['y']
+        delta = state['delta']
+        phi, t = x[:n_phi], x[n_phi:]
+
+        Gx = _Gx_plus_slack(prob, phi, t)
+        gtx, gtt = _GT_times(prob, z)
+        r_dual_x = prob.P_xx @ phi + prob.q_x + gtx
+        r_dual_t = (prob.P_t * t + prob.q_t + gtt) if n_t > 0 else jnp.zeros(0)
+        if p > 0:
+            r_dual_x = r_dual_x + prob.A_x.T @ y
+            if n_t > 0:
+                r_dual_t = r_dual_t + prob.A_t.T @ y
+        r_prim = Gx + s - h
+        r_eq = (
+            (prob.A_x @ phi + (prob.A_t @ t if n_t > 0 else 0.0) - b)
+            if p > 0 else jnp.zeros(0)
+        )
+        mu = jnp.dot(s, z) / nu
+
+        s_l_c, z_l_c, soc_batches = _unpack_cones(cones, s, z)
+        D_l = (z_l_c / s_l_c) if s_l_c is not None else jnp.zeros(0)
+
+        # Condensed φ Hessian: orthant Schur + SOC NT.
+        S = _assemble_S_eff(orth, D_l) if m_l > 0 else prob.P_xx
+        nt_data = []
+        for s_q, z_q, start, dim, count in soc_batches:
+            eta, w_bar, lam = _soc_nt_scaling(s_q, z_q)
+            # G_k acts on φ only → pad t-columns with zeros for the helper.
+            G_phi = G_x_q.reshape(count, dim, n_phi)
+            S = S + _soc_apply_Winv2_G(eta, w_bar, G_phi)
+            nt_data.append((eta, w_bar, lam, start, dim, count))
+
+        def apply_Winv2(v):
+            out = jnp.zeros_like(v)
+            if m_l > 0:
+                out = out.at[:m_l].set(D_l * v[:m_l])
+            for eta, w_bar, _lam, start, dim, count in nt_data:
+                vv = v[start:start + dim * count].reshape(count, dim)
+                inv_eta2 = 1.0 / (eta[:, 0] ** 2 + 1e-300)
+                Jw = _soc_J(w_bar)
+                Jv = _soc_J(vv)
+                term = 2.0 * Jw * jnp.sum(Jw * vv, axis=1, keepdims=True) - Jv
+                out = out.at[start:start + dim * count].set(
+                    (inv_eta2[:, None] * term).ravel()
+                )
+            return out
+
+        # Orthant t-elim pieces for the RHS.
+        Dr = apply_Winv2(r_prim)
+        gtx_Dr, gtt_Dr = _GT_times(prob, Dr)
+        rhs_phi = -(prob.P_xx @ phi + prob.q_x) - gtx_Dr
+        if p > 0:
+            rhs_phi = rhs_phi - prob.A_x.T @ y
+        if n_t > 0 and m_l > 0:
+            safe = jnp.clip(idx_l, 0, n_t - 1)
+            w_row = jnp.where(idx_l >= 0, D_l * coef_l ** 2, 0.0)
+            W = jnp.maximum(
+                prob.P_t + jnp.zeros(n_t, dtype=D_l.dtype).at[safe].add(w_row),
+                1e-30,
+            )
+            rhs_t = -(prob.P_t * t + prob.q_t) - gtt_Dr
+            if p > 0:
+                rhs_t = rhs_t - prob.A_t.T @ y
+            scale = jnp.where(idx_l >= 0, D_l * coef_l, 0.0)
+            U = jnp.zeros((n_t, n_phi), dtype=phi.dtype)
+            U = U.at[safe].add(scale[:, None] * G_x_l)
+            rhs_phi = rhs_phi - U.T @ (rhs_t / W)
+        else:
+            W = jnp.zeros(0, dtype=phi.dtype)
+            U = jnp.zeros((0, n_phi), dtype=phi.dtype)
+            rhs_t = jnp.zeros(0, dtype=phi.dtype)
+
+        if p == 0:
+            dphi, c_fac, d_used, ok = _chol_solve_reg(S, rhs_phi, delta, delta_max)
+
+            def solve_corr(rhs):
+                return jax.scipy.linalg.cho_solve((c_fac, True), rhs)
+        else:
+            _, c_fac, d_used, ok = _chol_solve_reg(S, rhs_phi, delta, delta_max)
+            AM = jax.scipy.linalg.cho_solve((c_fac, True), prob.A_x.T).T
+            Sch = AM @ prob.A_x + 1e-12 * jnp.eye(p, dtype=phi.dtype)
+            S_c = jnp.linalg.cholesky(Sch)
+            dy_aff = jax.scipy.linalg.cho_solve((S_c, True), AM @ rhs_phi + r_eq)
+            dphi = jax.scipy.linalg.cho_solve((c_fac, True), rhs_phi - prob.A_x.T @ dy_aff)
+
+            def solve_corr(rhs):
+                dy = jax.scipy.linalg.cho_solve((S_c, True), AM @ rhs + r_eq)
+                return jax.scipy.linalg.cho_solve((c_fac, True), rhs - prob.A_x.T @ dy)
+
+        if n_t > 0 and m_l > 0:
+            dt_aff = (rhs_t - U @ dphi) / W
+        else:
+            dt_aff = jnp.zeros(n_t, dtype=phi.dtype)
+        ds_aff = -(r_prim + _Gx_plus_slack(prob, dphi, dt_aff))
+        dz_aff = -apply_Winv2(ds_aff) - z
+
+        a_list = []
+        if m_l > 0:
+            a_list.append(_fraction_to_boundary_nn(s[:m_l], ds_aff[:m_l], tau))
+            a_list.append(_fraction_to_boundary_nn(z[:m_l], dz_aff[:m_l], tau))
+        for eta, w_bar, lam, start, dim, count in nt_data:
+            dlam_s = _soc_apply_Winv(
+                eta, w_bar,
+                ds_aff[start:start + dim * count].reshape(count, dim),
+            )
+            dlam_z = _soc_apply_W(
+                eta, w_bar,
+                dz_aff[start:start + dim * count].reshape(count, dim),
+            )
+            a_list.append(_soc_step_to_boundary(lam, dlam_s, tau))
+            a_list.append(_soc_step_to_boundary(lam, dlam_z, tau))
+        a_aff = jnp.min(jnp.stack(a_list)) if a_list else 1.0
+        mu_aff = jnp.dot(s + a_aff * ds_aff, z + a_aff * dz_aff) / nu
+        sigma = jnp.clip((mu_aff / (mu + 1e-30)) ** 3, 0.0, 1.0)
+
+        def jordan_div(lam_b, v):
+            det_b = jnp.sum(lam_b * _soc_J(lam_b), axis=1, keepdims=True)
+            det_b = jnp.where(jnp.abs(det_b) < 1e-300, 1e-300, det_b)
+            lam0_b = lam_b[:, :1]
+            lamb_b = lam_b[:, 1:]
+            v0 = v[:, :1]
+            vb = v[:, 1:]
+            rho0_b = (lam0_b * v0 - jnp.sum(lamb_b * vb, axis=1, keepdims=True)) / det_b
+            rhob_b = (lam0_b * vb - v0 * lamb_b) / det_b
+            return jnp.concatenate([rho0_b, rhob_b], axis=1)
+
+        cent = jnp.zeros(m, dtype=phi.dtype)
+        if m_l > 0:
+            cent = cent.at[:m_l].set(
+                (sigma * mu - ds_aff[:m_l] * dz_aff[:m_l]) / s[:m_l]
+            )
+        for eta, w_bar, lam, start, dim, count in nt_data:
+            ds_sc = _soc_apply_Winv(
+                eta, w_bar,
+                ds_aff[start:start + dim * count].reshape(count, dim),
+            )
+            dz_sc = _soc_apply_W(
+                eta, w_bar,
+                dz_aff[start:start + dim * count].reshape(count, dim),
+            )
+            cross_sc = _soc_jordan(ds_sc, dz_sc)
+            e = jnp.zeros((count, dim)).at[:, 0].set(1.0)
+            target_sc = sigma * mu * e - cross_sc
+            cent_sc = jordan_div(lam, target_sc)
+            cent = cent.at[start:start + dim * count].set(
+                _soc_apply_Winv(eta, w_bar, cent_sc).ravel()
+            )
+
+        Dr_c = apply_Winv2(r_prim) + cent
+        gtx_c, gtt_c = _GT_times(prob, Dr_c)
+        rhs_c = -(prob.P_xx @ phi + prob.q_x) - gtx_c
+        if p > 0:
+            rhs_c = rhs_c - prob.A_x.T @ y
+        if n_t > 0 and m_l > 0:
+            rhs_t_c = -(prob.P_t * t + prob.q_t) - gtt_c
+            if p > 0:
+                rhs_t_c = rhs_t_c - prob.A_t.T @ y
+            rhs_c = rhs_c - U.T @ (rhs_t_c / W)
+            dphi = solve_corr(rhs_c)
+            dt = (rhs_t_c - U @ dphi) / W
+        else:
+            dphi = solve_corr(rhs_c)
+            dt = jnp.zeros(n_t, dtype=phi.dtype)
+            rhs_t_c = rhs_t
+
+        if p > 0:
+            dy = jax.scipy.linalg.cho_solve((S_c, True), AM @ rhs_c + r_eq)
+        else:
+            dy = jnp.zeros(0, dtype=phi.dtype)
+
+        dx = jnp.concatenate([dphi, dt])
+        ds = -(r_prim + _Gx_plus_slack(prob, dphi, dt))
+        dz = cent - apply_Winv2(ds) - z
+
+        a_list = []
+        if m_l > 0:
+            a_list.append(_fraction_to_boundary_nn(s[:m_l], ds[:m_l], tau))
+            a_list.append(_fraction_to_boundary_nn(z[:m_l], dz[:m_l], tau))
+        for eta, w_bar, lam, start, dim, count in nt_data:
+            dlam_s = _soc_apply_Winv(
+                eta, w_bar, ds[start:start + dim * count].reshape(count, dim),
+            )
+            dlam_z = _soc_apply_W(
+                eta, w_bar, dz[start:start + dim * count].reshape(count, dim),
+            )
+            a_list.append(_soc_step_to_boundary(lam, dlam_s, tau))
+            a_list.append(_soc_step_to_boundary(lam, dlam_z, tau))
+        eta_step = jnp.minimum(jnp.maximum(0.99, 1.0 - mu), 0.99)
+        alpha = jnp.minimum(1.0, eta_step * jnp.min(jnp.stack(a_list)))
+
+        x_new = x + alpha * dx
+        s_new = s + alpha * ds
+        z_new = z + alpha * dz
+        y_new = y + alpha * dy if p > 0 else y
+        if m_l > 0:
+            s_new = s_new.at[:m_l].set(jnp.maximum(s_new[:m_l], 1e-300))
+            z_new = z_new.at[:m_l].set(jnp.maximum(z_new[:m_l], 1e-300))
+        for _eta, _wb, _lam, start, dim, count in nt_data:
+            e = jnp.zeros((count, dim)).at[:, 0].set(1.0)
+            sb = s_new[start:start + dim * count].reshape(count, dim)
+            zb = z_new[start:start + dim * count].reshape(count, dim)
+            s_new = s_new.at[start:start + dim * count].set(
+                (sb + jnp.maximum(1e-8 - _soc_min_eig(sb), 0.0)[:, None] * e).ravel()
+            )
+            z_new = z_new.at[start:start + dim * count].set(
+                (zb + jnp.maximum(1e-8 - _soc_min_eig(zb), 0.0)[:, None] * e).ravel()
+            )
+
+        step_ok = (
+            jnp.isfinite(x_new).all()
+            & jnp.isfinite(s_new).all()
+            & jnp.isfinite(z_new).all()
+            & ok
+        )
+        x_new = jnp.where(step_ok, x_new, x)
+        s_new = jnp.where(step_ok, s_new, s)
+        z_new = jnp.where(step_ok, z_new, z)
+        y_new = jnp.where(step_ok, y_new, y)
+        delta_new = jnp.where(
+            ~ok,
+            jnp.minimum(jnp.maximum(d_used * 10.0, 1e-8), delta_max),
+            jnp.maximum(d_used / 3.0, 1e-12),
+        )
+
+        pres, dres, gap, pobj, solved, inaccurate, cert_p, cert_d = _termination(
+            P, q, G, h, A, b, x_new, s_new, z_new, y_new, tol, tol_inacc,
+        )
+        status = jnp.where(
+            solved, jnp.int32(0),
+            jnp.where(
+                cert_p, jnp.int32(2),
+                jnp.where(
+                    cert_d, jnp.int32(3),
+                    jnp.where(~step_ok, jnp.int32(5), jnp.int32(4)),
+                ),
+            ),
+        )
+        done = (status == 0) | (status == 2) | (status == 3) | (status == 5)
+        return {
+            'x': x_new, 's': s_new, 'z': z_new, 'y': y_new,
+            'delta': delta_new,
+            'n_iter': state['n_iter'] + 1,
+            'pres': pres, 'dres': dres, 'gap': gap, 'pobj': pobj,
+            'status_code': status,
+            'done': done,
+        }
+
+    final = while_loop(cont, step, init_state)
+    x_out = final['x']
+    pobj_out = 0.5 * jnp.dot(x_out, P @ x_out) + jnp.dot(q, x_out)
+    status = final['status_code']
+    inaccurate = (
+        (final['pres'] < tol_inacc)
+        & (final['dres'] < tol_inacc)
+        & (final['gap'] < tol_inacc)
+    )
+    status = jnp.where((status == 4) & inaccurate, jnp.int32(1), status)
+
+    if verbose > 0:
+        jax.debug.print(
+            "SOCP-IPM-slack DONE: iters={it} status={st} pres={p:.2e}",
+            it=final['n_iter'], st=status, p=final['pres'],
+        )
+
+    return {
+        'fin_x': x_out,
+        'fin_s': final['s'],
+        'fin_z': final['z'],
+        'fin_y': final['y'],
+        'fin_f': pobj_out,
+        'fin_g': G @ x_out - h,
+        'fin_h': jnp.zeros(0, dtype=x_out.dtype) if p == 0 else (A @ x_out - b),
         'status_code': status,
         'niter': final['n_iter'],
         'pres': final['pres'],

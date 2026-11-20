@@ -105,7 +105,7 @@ Fixed return pytree under `lax.cond` (`fin_z` length-1; `status_code` int). Map 
 
 1. `state, problem_vars, problem_kwargs = canonicalize(problem_class, **kwargs)`
 2. `solve_results = solve_special(problem_class, state['x_flat_init'], problem_vars, problem_kwargs, solver_options)`
-3. `status_code` → `kkt_mode` → `_quadcoil_finish_nojit(state, ...)`
+3. `status_code` → `adjoint_mode` → `_quadcoil_finish_nojit(state, ...)`
 
 [`solve_special`](src/quadcoil/solvers/special/__init__.py): `(x_init, problem_vars, problem_kwargs, ...)` → `solve_qcqp_one`.
 

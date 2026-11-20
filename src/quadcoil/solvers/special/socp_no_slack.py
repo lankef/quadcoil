@@ -1,4 +1,4 @@
-"""Canonical QP / conic problem form for special solvers."""
+"""Canonical QP / SOCP forms without slack variables for special solvers."""
 from typing import NamedTuple
 
 import jax

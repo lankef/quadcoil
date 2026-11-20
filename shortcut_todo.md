@@ -4,10 +4,10 @@ Special convex solvers for narrow problem classes. Generic AugLag/IPM/SLSQP rema
 
 ## 1. Architecture and routing — done
 
-- `solvers/special/` package: `classify`, `qcqp_one`, `qp_form`, `ipm_conic`, `qp_cpu`
+- `solvers/special/` package: `classify`, `qcqp_one`, `socp_no_slack`, `ipm_conic`, `qp_cpu`
 - `classify_problem` detects `qcqp_one` then `qp` (static args; runs at trace time)
 - Special path lives inside jitted `_quadcoil_pure` via static `enable_special`
-- `kkt_mode='special'` for `qcqp_one`; `kkt_mode='special_conic'` for multi-constraint QP
+- `adjoint_mode='special'` for `qcqp_one`; `adjoint_mode='special_conic'` for multi-constraint QP
 - Focused classify + routing tests in `tests/test_special_classify.py`
 
 ## 2. Support for `qcqp_one` — done
@@ -20,11 +20,11 @@ Special convex solvers for narrow problem classes. Generic AugLag/IPM/SLSQP rema
 ## 3. Support for QP (no `linear_slack`) — done
 
 - `classify_problem` returns `'qp'` for quadratic/linear objectives + linear `<=`/`>=` constraints
-- `qp_form.canonicalize_qp` materialises `(P, q, G, h[, A, b])`
+- `socp_no_slack.canonicalize_qp` materialises `(P, q, G, h[, A, b])`
 - `ipm_conic.solve_conic_ipm`: speed-oriented Mehrotra for orthant (QP) and SOCP branches
 - **Default QP backend is `special_backend='ipm_conic'`** (alias `'ipm'`). Clarabel is opt-in via `special_backend='clarabel'`
 - `qp_cpu.solve_conic_clarabel`: Clarabel via `jax.pure_callback` (optional FFI scaffold in `ffi/clarabel/`)
-- `kkt_mode='special_conic'` for the QP adjoint (no scalar-`g` reshape)
+- `adjoint_mode='special_conic'` for the QP adjoint (no scalar-`g` reshape)
 - Generic `ipm.py` fixed (F1–F7): full Mehrotra, no m×m solves, infeasible starts, Cholesky inertia correction
 - Tests: `test_ipm`, `test_ipm_conic`, `test_qp_cpu`
 
@@ -34,16 +34,27 @@ Special convex solvers for narrow problem classes. Generic AugLag/IPM/SLSQP rema
   linear `<=`/`>=` plus at least one convex quadratic `<=` constraint
 - `canonicalize_socp` rewrites each scalar quadratic as a rotated SOC of
   size `n+2`; dual map `λ = z₀ + z_last` for the adjoint
-- Routed through `ipm_conic` SOCP branch (`kkt_mode='special_conic'`)
+- Routed through `ipm_conic` SOCP branch (`adjoint_mode='special_conic'`)
 - Hardened SOCP IPM: Lorentz step-to-boundary quadratic, corrector cent
   sign, Ruiz SOC max-equalization
 - Tests: `test_socp`, extended `test_ipm_conic` / `test_special_classify`
 - Benchmark: `scratch_qp/bench_regcoil_socp.py` (filament REGCOIL)
 
-Still open (slack quantities):
-- Extend classification for `linear_slack` / `quadratic_slack`
-- Introduce slack variables and affine inequalities in the special problem representation
-- Cover L∞ / L1 objectives and `<=` constraints built from affine fields
+## 4b. Slack QP / SOCP (`linear_slack` / `quadratic_slack`) — done
+
+- `classify_problem` accepts `linear_slack` / `quadratic_slack`; `problem_has_slack` forces
+  `smoothing='slack'` (else `None`) and `merge_constraints=False` on the special path
+- `socp_slack.canonicalize_conic_slack`: structured `x=(φ,t)`, Phi-only Jacobians,
+  analytic slack columns (`slack_idx` / `slack_coef`); L1 uses a **linear** cost on `t`
+- `ipm_conic`: orthant path with diagonal `t`-elimination; SOC+slack keeps orthant
+  structured and adds NT SOC blocks on `φ` only (no dense `m×n_t` for L1)
+- Clarabel: densify → `solve_conic_clarabel` (`special_backend='clarabel'`, CPU)
+- Routing: exact via `special_backend`; with `value_only=False`, gradients follow
+  `kkt_mode`: `'exact'` (slack-problem adjoint), `'approx'` (default; approx-problem
+  adjoint at exact `Φ` with lstsq duals), or `'polish'` (re-solve with user `solver`,
+  `'ipm'` or `'auglag-lbfgs'`, on `smoothing='approx'` from exact `Φ`)
+- Tests: `tests/test_socp_slack.py` (incl. Clarabel skip-if-missing + AugLag polish)
+- Benchmark: `scratch_qp/bench_dipole_l1.py` (see §5 dipole L1)
 
 ## 5. Performance testing, new tests, and green suite — mostly done
 
@@ -77,18 +88,18 @@ From `docs/examples/filament.ipynb` §2.2 (li383 modular-coil topology constrain
 
 | Solver | f_B (CPU) | min K_θ (CPU) | warm CPU [s] | f_B (GPU) | min K_θ (GPU) | warm GPU [s] | GPU/CPU |
 |--------|----------:|--------------:|-------------:|----------:|--------------:|-------------:|--------:|
-| Clarabel (`special_backend='clarabel'`) | 4.891611e-02 | +3.34e-02 | 1.1242 | — | — | — | CPU-only |
-| `ipm_conic` (default QP) | 4.891611e-02 | +8.74e-02 | 0.7810 | 4.891611e-02 | +8.74e-02 | 0.2766 | 2.82× |
-| Generic IPM, `smoothing=None` | 4.891612e-02 | +8.29e-01 | 1.7999 | 4.891612e-02 | +8.29e-01 | 0.2936 | 6.13× |
-| AugLag, `smoothing=None` | 6.512024e-02 | −2.10e-03 | 7.5431 | 5.773484e-02 | −2.71e+01 | 2.0386 | 3.70× |
-| Generic IPM, `smoothing=approx` | 5.263522e-02 | +5.89e+05 | 1.1851 | 5.004735e-02 | −5.35e+05 | 0.6475 | 1.83× |
-| AugLag, `smoothing=approx` | 5.264011e-02 | +5.92e+05 | 12.7389 | 5.264059e-02 | +5.89e+05 | 2.0776 | 6.13× |
+| Clarabel (`special_backend='clarabel'`) | 4.891611e-02 | +3.34e-02 | 1.9606 | — | — | — | CPU-only |
+| `ipm_conic` (default QP) | 4.891611e-02 | +8.87e-02 | 1.6874 | 4.891611e-02 | +8.87e-02 | 0.2716 | 6.21× |
+| Generic IPM, `smoothing=None` | 4.891612e-02 | +8.29e-01 | 3.6085 | 4.891612e-02 | +8.29e-01 | 0.2841 | 12.70× |
+| AugLag, `smoothing=None` | 6.511655e-02 | −1.34e+01 | 9.1556 | 5.773294e-02 | −5.24e+01 | 2.0295 | 4.51× |
+| Generic IPM, `smoothing=approx` | 5.263522e-02 | +5.89e+05 | 1.7998 | 5.004735e-02 | −5.35e+05 | 0.6085 | 2.96× |
+| AugLag, `smoothing=approx` | 5.264011e-02 | +5.92e+05 | 14.1018 | 5.264059e-02 | +5.89e+05 | 2.0068 | 7.03× |
 
 Takeaways:
 - Exact-QP trio (Clarabel, `ipm_conic`, generic IPM/`None`) agree on `f_B ≈ 4.891611e-02` and are pointwise feasible
 - `approx` designs land near `f_B ≈ 5.26e-02` (~8% higher); IPM/`approx` on GPU was not pointwise-feasible here
-- AugLag/`None` did not finish cleanly within the iteration budget (incomplete solves)
-- No-recompile: `_quadcoil_pure._cache_size()` unchanged when `constraint_value` changes (`ipm_conic` and Clarabel)
+- AugLag/`None` still does not finish cleanly (hard outer `Δx` / budget); CPU and GPU leave `min K_θ` negative
+- GPU warm `ipm_conic` ~6× vs CPU; summaries: `scratch_qp/summary_cpu_gpu.{json,md}`
 
 Reproduce:
 ```bash
@@ -119,30 +130,30 @@ From `docs/examples/filament.ipynb` constrained REGCOIL (minimize `f_K` s.t. `K_
 
 | Device | Algorithm | Smoothing | Init | Status | niter | f_K | f_B | f_B/target | min K_θ | cold [s] | warm [s] |
 |--------|-----------|-----------|------|--------|------:|----:|----:|----------:|--------:|---------:|---------:|
-| cpu | ipm_conic | special | n/a | solved | 20 | 6.108772e+13 | 1.052407e-01 | 1.0000 | 3.0859e-02 | 3.782 | 1.216 |
-| cpu | ipm | None | cold | solved | 9 | 6.108772e+13 | 1.052407e-01 | 1.0000 | 1.3653e-02 | 3.706 | 1.503 |
-| cpu | ipm | None | warm | solved | 16 | 6.108772e+13 | 1.052407e-01 | 1.0000 | 1.5579e-02 | 5.688 | 1.347 |
-| cpu | auglag | None | cold | not_converged | 697 | 6.109420e+13 | 1.052405e-01 | 1.0000 | 1.9813e-01 | 12.613 | 8.268 |
-| cpu | auglag | None | warm | not_converged | 1127 | 6.108801e+13 | 1.052419e-01 | 1.0000 | −6.0639e+00 | 12.973 | 8.109 |
-| cpu | ipm | approx | cold | solved | 7 | 6.109011e+13 | 1.052407e-01 | 1.0000 | 1.6787e+05 | 4.027 | 1.188 |
-| cpu | ipm | approx | warm | max_iterations | 100 | 3.032940e+19 | 9.313067e+01 | 884.9299 | −3.0666e+10 | 4.868 | 1.659 |
-| cpu | auglag | approx | cold | not_converged | 1948 | 6.108772e+13 | 1.052530e-01 | 1.0001 | 1.6919e+05 | 16.065 | 10.734 |
-| cpu | auglag | approx | warm | not_converged | 1410 | 6.107900e+13 | 1.052946e-01 | 1.0005 | 1.6801e+05 | 13.243 | 8.639 |
-| cuda | ipm_conic | special | n/a | solved | 20 | 6.108772e+13 | 1.052407e-01 | 1.0000 | 3.0859e-02 | 8.635 | 0.275 |
-| cuda | ipm | None | cold | solved | 9 | 6.108772e+13 | 1.052407e-01 | 1.0000 | 1.3653e-02 | 7.576 | 0.301 |
-| cuda | ipm | None | warm | solved | 16 | 6.108772e+13 | 1.052407e-01 | 1.0000 | 1.5579e-02 | 7.834 | 0.341 |
-| cuda | auglag | None | cold | not_converged | 845 | 6.108786e+13 | 1.052443e-01 | 1.0000 | −1.1433e+01 | 10.670 | 1.489 |
-| cuda | auglag | None | warm | not_converged | 1149 | 6.108854e+13 | 1.052406e-01 | 1.0000 | −3.9348e-02 | 11.564 | 2.201 |
-| cuda | ipm | approx | cold | solved | 7 | 6.109011e+13 | 1.052407e-01 | 1.0000 | 1.6787e+05 | 7.398 | 0.276 |
-| cuda | ipm | approx | warm | max_iterations | 100 | 3.136819e+19 | 9.377723e+01 | 891.0735 | −3.0941e+10 | 8.323 | 0.891 |
-| cuda | auglag | approx | cold | not_converged | 2026 | 6.109018e+13 | 1.052408e-01 | 1.0000 | 1.6947e+05 | 12.048 | 2.741 |
-| cuda | auglag | approx | warm | not_converged | 1329 | 6.108909e+13 | 1.052468e-01 | 1.0001 | 1.6940e+05 | 11.839 | 1.999 |
+| cpu | ipm_conic | special | n/a | solved | 20 | 6.108772e+13 | 1.052407e-01 | 1.0000 | 3.0859e-02 | 5.814 | 2.416 |
+| cpu | ipm | None | cold | solved | 9 | 6.108772e+13 | 1.052407e-01 | 1.0000 | 1.3653e-02 | 7.818 | 2.541 |
+| cpu | ipm | None | warm | solved | 16 | 6.108772e+13 | 1.052407e-01 | 1.0000 | 1.5579e-02 | 6.565 | 2.044 |
+| cpu | auglag | None | cold | not_converged | 848 | 6.108653e+13 | 1.052500e-01 | 1.0001 | −5.2148e+01 | 12.418 | 7.658 |
+| cpu | auglag | None | warm | not_converged | 1104 | 6.108815e+13 | 1.052408e-01 | 1.0000 | −9.5639e-02 | 14.958 | 9.802 |
+| cpu | ipm | approx | cold | solved | 7 | 6.109011e+13 | 1.052407e-01 | 1.0000 | 1.6787e+05 | 4.586 | 0.990 |
+| cpu | ipm | approx | warm | solved | 11 | 6.109011e+13 | 1.052407e-01 | 1.0000 | 1.6787e+05 | 5.528 | 0.570 |
+| cpu | auglag | approx | cold | not_converged | 1638 | 6.109035e+13 | 1.052408e-01 | 1.0000 | 1.6555e+05 | 17.650 | 12.009 |
+| cpu | auglag | approx | warm | not_converged | 1405 | 6.109021e+13 | 1.052430e-01 | 1.0000 | 1.6641e+05 | 15.742 | 9.063 |
+| cuda | ipm_conic | special | n/a | solved | 20 | 6.108772e+13 | 1.052407e-01 | 1.0000 | 3.0859e-02 | 8.569 | 0.269 |
+| cuda | ipm | None | cold | solved | 9 | 6.108772e+13 | 1.052407e-01 | 1.0000 | 1.3653e-02 | 7.531 | 0.302 |
+| cuda | ipm | None | warm | solved | 16 | 6.108772e+13 | 1.052407e-01 | 1.0000 | 1.5579e-02 | 7.794 | 0.334 |
+| cuda | auglag | None | cold | not_converged | 845 | 6.108786e+13 | 1.052443e-01 | 1.0000 | −1.1433e+01 | 10.667 | 1.476 |
+| cuda | auglag | None | warm | not_converged | 1149 | 6.108854e+13 | 1.052406e-01 | 1.0000 | −3.9348e-02 | 11.575 | 2.218 |
+| cuda | ipm | approx | cold | solved | 7 | 6.109011e+13 | 1.052407e-01 | 1.0000 | 1.6787e+05 | 7.381 | 0.284 |
+| cuda | ipm | approx | warm | max_iterations | 100 | 3.136819e+19 | 9.377723e+01 | 891.0735 | −3.0941e+10 | 8.322 | 0.895 |
+| cuda | auglag | approx | cold | not_converged | 2008 | 6.108894e+13 | 1.052468e-01 | 1.0001 | 1.6772e+05 | 11.969 | 2.603 |
+| cuda | auglag | approx | warm | not_converged | 1279 | 6.110081e+13 | 1.051892e-01 | 0.9995 | 1.6770e+05 | 11.423 | 1.648 |
 
 Takeaways:
 - Exact trio (`ipm_conic`, IPM/`None` cold & warm) agree on `f_K ≈ 6.108772e+13`, `f_B/target = 1`, and are pointwise feasible
-- GPU warm speedup for `ipm_conic`: 1.216 s → 0.275 s (~4.4×)
-- IPM/`approx`/cold matches exact `f_B`/`f_K` closely and is fast; IPM/`approx`/warm diverges on both devices
-- AugLag often reaches similar `f_B` but not fully converged / not always pointwise feasible within the budget
+- GPU warm speedup for `ipm_conic`: 2.416 s → 0.269 s (~9×)
+- IPM/`approx`/cold matches exact `f_B`/`f_K` closely; CPU IPM/`approx`/warm now solves (was diverging); CUDA IPM/`approx`/warm still diverges
+- AugLag often reaches similar `f_B` but stays `not_converged` / not always pointwise feasible within the budget
 
 Reproduce:
 ```bash
@@ -151,7 +162,74 @@ BENCH_PLATFORM=cuda python scratch_qp/bench_regcoil_socp.py   # use a CUDA jax e
 python scratch_qp/merge_regcoil_summary.py
 ```
 
+### Dipole L1 slack SOCP benchmark
+
+From `docs/examples/dipole_density.ipynb` (minimize `f_l1_Phi` s.t. `f_B`, `f_max_Phi`).
+Script: `scratch_qp/bench_dipole_l1.py`.
+
+| Item | Value |
+|------|--------|
+| Plasma | li383 (`docs/examples/data/surfaces.json`) |
+| Separation | `0.1` m |
+| Objective | `f_l1_Phi` (unit from REGCOIL-like init) |
+| Constraints | `f_B <= f_B_target`, `f_max_Phi <= f_Phi_ctrl` |
+| Fourier | `mpol = ntor = 4` |
+| Special class | `'socp'` with structured slack `t`-elim; Clarabel densifies on CPU |
+| Rows | `ipm_conic`/`clarabel` exact + polish via `solver`; generic approx × {cold, NESCOIL, exact-warm} |
+
+**Targets** (from `scratch_qp/dipole_l1_targets.json`):
+
+- `f_B_target` = `2.672433e-02`
+- `f_Phi_ctrl` = `3.103870e+05`
+- `unit_l1` = `2.815199e+06`
+
+Feasibility: `f_B/tgt ≤ 1` and `f_Phi/ctrl ≤ 1`.
+
+**Hardware.** CPU `TFRT_CPU_0` (`desc` env, Clarabel 0.11.1); GPU `cuda:0` (RTX 4060; Clarabel skipped). Warm = median of 3 after one cold compile.
+
+**Grad check** (CPU, `ipm_conic`, `polish=False` (now `kkt_mode='exact'`), metric `f_l1_Phi`): status `solved_inaccurate` (niter 50); central FD on 3 plasma dofs → `max_rel_err ≈ 0.690` (signs agree; inaccurate KKT duals).
+
+| Device | algo | init | warm [s] | status | f_l1_Phi | f_B | f_B/tgt | f_max_Phi | f_Phi/ctrl |
+|--------|------|------|---------:|--------|---------:|----:|--------:|----------:|-----------:|
+| cpu | ipm_conic | exact | 1.440 | solved_inaccurate | 2.0915e+06 | 2.6724e-02 | 1.0000 | 2.9425e+05 | 0.9480 |
+| cpu | ipm_conic | polish_ipm | 4.833 | solved | 2.0915e+06 | 2.6724e-02 | 1.0000 | 2.9425e+05 | 0.9480 |
+| cpu | ipm_conic | polish_auglag | 11.426 | not_converged | 2.0915e+06 | 2.6724e-02 | 1.0000 | 2.9425e+05 | 0.9480 |
+| cpu | clarabel | exact | 0.675 | solved | 2.0915e+06 | 2.6724e-02 | 1.0000 | 2.9425e+05 | 0.9480 |
+| cpu | clarabel | polish_ipm | 3.658 | max_iterations | 3.8076e+12 | 5.0409e+10 | ≫1 | 2.2821e+11 | ≫1 |
+| cpu | clarabel | polish_auglag | 4.708 | not_converged | 2.0915e+06 | 2.6724e-02 | 1.0000 | 2.9425e+05 | 0.9480 |
+| cpu | ipm | cold | 1.625 | max_iterations | 2.4283e+06 | 4.1098e-02 | 1.5379 | 2.7533e+05 | 0.8871 |
+| cpu | ipm | warm_nescoil | 0.968 | max_iterations | 9.8672e+07 | 8.0257e+01 | 3003 | 8.9178e+06 | 28.73 |
+| cpu | auglag | cold | 3.884 | not_converged | 2.0915e+06 | 2.6727e-02 | 1.0001 | 2.9424e+05 | 0.9480 |
+| cpu | auglag | warm_nescoil | 3.092 | not_converged | 2.0915e+06 | 2.6724e-02 | 1.0000 | 2.9424e+05 | 0.9480 |
+| cpu | ipm | warm_exact | 1.317 | solved | 2.0915e+06 | 2.6724e-02 | 1.0000 | 2.9425e+05 | 0.9480 |
+| cpu | auglag | warm_exact | 3.377 | not_converged | 2.0915e+06 | 2.6725e-02 | 1.0000 | 2.9424e+05 | 0.9480 |
+| cuda | ipm_conic | exact | 0.325 | solved_inaccurate | 2.0915e+06 | 2.6724e-02 | 1.0000 | 2.9425e+05 | 0.9480 |
+| cuda | ipm_conic | polish_ipm | 2.206 | solved | 2.0915e+06 | 2.6724e-02 | 1.0000 | 2.9425e+05 | 0.9480 |
+| cuda | ipm_conic | polish_auglag | 2.831 | not_converged | 2.0915e+06 | 2.6724e-02 | 1.0000 | 2.9425e+05 | 0.9480 |
+| cuda | ipm | cold | 0.604 | max_iterations | 2.4283e+06 | 4.1098e-02 | 1.5379 | 2.7533e+05 | 0.8871 |
+| cuda | ipm | warm_nescoil | 0.437 | max_iterations | 4.6802e+13 | 9.7410e+12 | ≫1 | 3.0495e+12 | ≫1 |
+| cuda | auglag | cold | 0.637 | not_converged | 2.0915e+06 | 2.6725e-02 | 1.0000 | 2.9424e+05 | 0.9480 |
+| cuda | auglag | warm_nescoil | 0.601 | not_converged | 2.0915e+06 | 2.6725e-02 | 1.0000 | 2.9424e+05 | 0.9480 |
+| cuda | ipm | warm_exact | 0.234 | solved | 2.0915e+06 | 2.6724e-02 | 1.0000 | 2.9425e+05 | 0.9480 |
+| cuda | auglag | warm_exact | 0.519 | not_converged | 2.0916e+06 | 2.6723e-02 | 1.0000 | 2.9425e+05 | 0.9480 |
+
+Takeaways:
+- Clarabel exact matches `ipm_conic` objective/feasibility and is faster on warm CPU (0.68 s vs 1.44 s); status `solved` at 18 iters
+- `ipm_conic`→IPM polish now reports `solved` (niter 3) and stays feasible; Clarabel→IPM polish still diverges
+- AugLag polish (hot-start `c_init=100` + lstsq duals) stays feasible but `not_converged` (hard `Δx`); Clarabel→AugLag polish warm ~4.7 s
+- Exact special remains the most reliable path; GPU warm exact ~4.4× vs CPU
+- Summaries: `scratch_qp/summary_dipole_l1_{cpu,cuda}.{json,md}`
+
+Reproduce:
+```bash
+BENCH_PLATFORM=cpu PYTHONPATH=src /scratch/miniconda3/envs/desc/bin/python scratch_qp/bench_dipole_l1.py
+BENCH_PLATFORM=cuda PYTHONPATH=src /scratch/miniconda3/envs/desc/bin/python scratch_qp/bench_dipole_l1.py
+```
+
 Still open:
+- Cleaning up signature: smoothing does not make sense any more. In any given solve mutliple smoothing is used.
+- Maybe other arguments can be grouped together. 
 - Broader suite green (full `unittest discover`)
 - Complete Clarabel.cpp FFI handler body (scaffold in `ffi/clarabel/` is a stub)
-- Slack quantities (`linear_slack` / `quadratic_slack`) for the special path
+- Why Clarabel→IPM approx polish diverges (AugLag polish from same Φ is fine)
+- Tighten conic `maxiter` / dual quality so `kkt_mode='exact'` FD grads agree (current `max_rel_err≈0.69`)

@@ -1,6 +1,7 @@
 from .auglag import (
     solve_constrained_auglag_lbfgs,
     solve_unconstrained_auglag_lbfgs,
+    estimate_multipliers,
     recover_multipliers,
     # Different shapes for constraint function g 
     gplus_hard,

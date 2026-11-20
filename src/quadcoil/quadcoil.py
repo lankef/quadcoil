@@ -13,23 +13,26 @@ from quadcoil.solvers import (
     solve_unconstrained_auglag_lbfgs,
     solve_unconstrained_ipm,
     solve_unconstrained_slsqp,
+    estimate_multipliers,
     recover_multipliers,
     stationarity_kkt,
     adjoint_kkt,
 )
 from quadcoil.solvers.special import (
     classify_problem,
+    problem_has_slack,
     solve_qcqp_one,
     QCQP_ONE_STATUS,
     canonicalize_qp,
     canonicalize_socp,
+    canonicalize_conic_slack,
+    densify_slack_problem,
     orthant_cones,
     solve_conic_ipm,
     solve_conic_clarabel,
     SPECIAL_STATUS,
     CONIC_STATUS,
 )
-
 from quadcoil.wrapper import _parse_objectives, _parse_constraints, _resolve_quadpoints
 from functools import partial
 from quadcoil.quantities import Bnormal, K_cyl
@@ -112,6 +115,7 @@ QUADCOIL_STATIC_ARGNAMES=[
     'precond_dims',
     # - Constraint handling and adjoint
     'value_only',
+    'kkt_mode',
     'convex',
     'merge_constraints',
     # - Solver options
@@ -133,6 +137,8 @@ QUADCOIL_STATIC_ARGNAMES=[
     'enable_special',
     'special_backend',
 ]
+KKT_MODES = ('exact', 'approx', 'polish')
+
 def _quadcoil_prepare_nojit(
     # Now, the regular arguments.
     nfp:int, # Documented
@@ -461,6 +467,32 @@ def _quadcoil_prepare_nojit(
         g_list = g_obj_list + g_cons_list
         h_list = h_obj_list + h_cons_list
         aux_dofs_init = aux_dofs_obj | aux_dofs_cons
+        # Convexity tag per g_list entry (obj slack → quantity type;
+        # constraint aux slack → linear_slack; centered constraint →
+        # quantity type).  Used only to build g_blocks.
+        _g_types = []
+        _onames = (
+            (objective_name,) if isinstance(objective_name, str)
+            else tuple(objective_name or ())
+        )
+        for _on in _onames:
+            _q = get_quantity(_on)
+            if _q.scaled_g_ineq_impl(smoothing) is not None:
+                _g_types.append(_q.convexity_type)
+        _cnames = (
+            (constraint_name,) if isinstance(constraint_name, str)
+            else tuple(constraint_name or ())
+        )
+        _ctypes = (
+            (constraint_type,) if isinstance(constraint_type, str)
+            else tuple(constraint_type or ())
+        )
+        for _cn, _ct in zip(_cnames, _ctypes):
+            _q = get_quantity(_cn)
+            if _q.scaled_g_ineq_impl(smoothing) is not None and _ct in ('<=', '>='):
+                _g_types.append('linear_slack')
+            if _ct in ('<=', '>='):
+                _g_types.append(_q.convexity_type)
 
         f_obj_x = lambda x, qp_temp=qp_temp, f_obj=f_obj: f_obj(qp_temp, x)
         g_ineq_x = lambda x, qp_temp=qp_temp, g_list=g_list: merge_callables(
@@ -479,7 +511,12 @@ def _quadcoil_prepare_nojit(
             n_g = len(g_list)
         # Merging equality constraints is not supported yet    
         n_h = len(h_list)
-        return f_obj_x, g_ineq_x, h_eq_x, n_g, n_h, aux_dofs_init
+        # Stash per-callable layout for g_blocks (KKT callers still unpack 6).
+        f_g_ineq_h_eq_from_y._last_g_list = g_list
+        f_g_ineq_h_eq_from_y._last_g_types = tuple(_g_types)
+        return (
+            f_obj_x, g_ineq_x, h_eq_x, n_g, n_h, aux_dofs_init,
+        )
 
     # ----- Creating Initializing phi -----
     # Defining a shared problem parameter object
@@ -487,6 +524,8 @@ def _quadcoil_prepare_nojit(
     # f, g, h are Callable(qp, {'phi':, ..., })
     # i.e., they accepts unscaled input
     f_obj, g_ineq, h_eq, n_g, n_h, aux_dofs_init = f_g_ineq_h_eq_from_y(y_dict_current)
+    g_list_for_blocks = getattr(f_g_ineq_h_eq_from_y, '_last_g_list', [])
+    g_types_for_blocks = getattr(f_g_ineq_h_eq_from_y, '_last_g_types', ())
     constrained = not ((n_g == 0) and (n_h == 0))
 
     if phi_init_with_nescoil:
@@ -622,27 +661,7 @@ def _quadcoil_prepare_nojit(
     # We now flatten x into a jax array so that we can pass it into a solver.
     x_flat_init, unravel_x = flatten_util.ravel_pytree(x_dict)
 
-    # ── Static inequality layout (g_blocks) ──────────────────────────────
-    # One (convexity_type, n_rows) per constraint quantity, in
-    # constraint_name order.  Sizes come from eval_shape of the raw
-    # quantity at dofs_init; with smoothing=None the inequality residual
-    # has the same shape (approx would collapse to a scalar, but the
-    # special path forces smoothing=None).  Python ints → static at trace.
-    if isinstance(constraint_name, str):
-        _cnames_for_blocks = (constraint_name,)
-    elif isinstance(constraint_name, (tuple, list)):
-        _cnames_for_blocks = tuple(constraint_name)
-    else:
-        _cnames_for_blocks = ()
-    g_blocks = []
-    for _cname in _cnames_for_blocks:
-        _qty = get_quantity(_cname)
-        _shp = eval_shape(_qty, qp, dofs_init).shape
-        _n_rows = 1
-        for _d in _shp:
-            _n_rows *= int(_d)
-        g_blocks.append((_qty.convexity_type, _n_rows))
-    g_blocks = tuple(g_blocks)
+    n_phi = int(jnp.atleast_1d(x_dict['phi_precond']).size)
 
     def flat_x_to_dofs(x, unravel_x=unravel_x, phi_unit=phi_unit):
         d = unravel_x(x)
@@ -661,6 +680,37 @@ def _quadcoil_prepare_nojit(
     
     mu_init = jnp.zeros(eval_shape(g_precond, x_flat_init).shape)
     lam_init = jnp.zeros(eval_shape(h_precond, x_flat_init).shape)
+
+    # ── Static inequality layout (g_blocks) ──────────────────────────────
+    # One entry per callable in g_list, with nrows from eval_shape at the
+    # real aux-aware dofs so stellsym / stacking match g_precond.
+    _dofs_for_blocks = flat_x_to_dofs(x_flat_init)
+    g_blocks = []
+    if g_list_for_blocks and len(g_types_for_blocks) == len(g_list_for_blocks):
+        for _g_fn, _g_ty in zip(g_list_for_blocks, g_types_for_blocks):
+            _shp = eval_shape(_g_fn, qp, _dofs_for_blocks).shape
+            _n_rows = 1
+            for _d in _shp:
+                _n_rows *= int(_d)
+            g_blocks.append((_g_ty, _n_rows))
+    elif isinstance(constraint_name, str):
+        _cnames_for_blocks = (constraint_name,)
+        for _cname in _cnames_for_blocks:
+            _qty = get_quantity(_cname)
+            _shp = eval_shape(_qty, qp, dofs_init).shape
+            _n_rows = 1
+            for _d in _shp:
+                _n_rows *= int(_d)
+            g_blocks.append((_qty.convexity_type, _n_rows))
+    elif isinstance(constraint_name, (tuple, list)):
+        for _cname in constraint_name:
+            _qty = get_quantity(_cname)
+            _shp = eval_shape(_qty, qp, dofs_init).shape
+            _n_rows = 1
+            for _d in _shp:
+                _n_rows *= int(_d)
+            g_blocks.append((_qty.convexity_type, _n_rows))
+    g_blocks = tuple(g_blocks)
     
     # ----- Summarizing initialization -----
     # This block prints out a summary on the auxiliary vars and 
@@ -723,20 +773,27 @@ def _quadcoil_prepare_nojit(
         'mu_init': mu_init,
         'lam_init': lam_init,
         'g_blocks': g_blocks,
+        'n_phi': n_phi,
+        'phi_unit': phi_unit,
     }
 
 
-def _quadcoil_finish_nojit(state, solve_results, *, kkt_mode):
+def _quadcoil_finish_nojit(state, solve_results, *, adjoint_mode):
     r'''Evaluate metrics and KKT adjoints after a primal solve.
 
     Parameters
     ----------
-    kkt_mode : str
+    adjoint_mode : str
         ``'auto'`` selects KKT form from ``state['solver']`` and whether the
         problem is constrained (generic path). ``'special'`` selects the
         special-solver adjoint: constrained KKT with ``fin_z`` when feasible,
         or unconstrained stationarity of ``g`` (argmin-g map) when infeasible,
         chosen at runtime by ``lax.cond`` on ``status_code``.
+        ``'special_conic'`` uses the conic duals ``fin_z`` of a multi-constraint
+        QP/SOCP. ``'approx_at_exact'`` treats ``fin_x`` as a solution of
+        ``state``'s problem regardless of how it was obtained: multipliers are
+        re-estimated by least squares (inequality ones clipped at 0), and the
+        derivatives are NaN unless ``status_code`` is 0 or 1.
     '''
     qp = state['qp']
     f_obj = state['f_obj']
@@ -805,11 +862,29 @@ def _quadcoil_finish_nojit(state, solve_results, *, kkt_mode):
             parts.append(jnp.atleast_1d(v).ravel())
         return jnp.concatenate(parts)
 
-    # kkt_mode:
+    # Least-squares multiplier recovery at x_opt, with g and h stacked into
+    # one inequality-style block (used by the AugLag and approx_at_exact
+    # adjoints, which have no solver duals for this problem).
+    def _recovered_multipliers(clip_ineq):
+        z_ineq, z_eq = recover_multipliers(
+            x_opt, y_flat, f_g_ineq_h_eq_from_y, unravel_y, flat_x_to_dofs,
+        )
+        if clip_ineq:
+            z_ineq = jnp.maximum(z_ineq, 0.)
+        return jnp.concatenate([z_ineq, z_eq])
+
+    def f_g_combined_from_y(y_dict):
+        f_obj_i, g_ineq_i, h_eq_i, n_g_i, n_h_i, aux = f_g_ineq_h_eq_from_y(y_dict)
+        g_combined = lambda dofs: jnp.concatenate([g_ineq_i(dofs), h_eq_i(dofs)])
+        h_empty = lambda dofs: jnp.zeros(0)
+        return f_obj_i, g_combined, h_empty, n_g_i + n_h_i, 0, aux
+
+    # adjoint_mode:
     #   'auto' — generic path: mirror legacy auglag/ipm/slsqp dispatch
     #   'special' — qcqp_one (lax.cond on status; scalar-g infeasible branch)
     #   'special_conic' — multi-constraint QP/SOCP (no scalar-g reshape)
-    if kkt_mode == 'special':
+    #   'approx_at_exact' — approx problem at the exact Φ (recovered duals)
+    if adjoint_mode == 'special':
         status_code = solve_results['status_code']
         z_opt = solve_results.get('fin_z', jnp.zeros(1, dtype=x_opt.dtype))
 
@@ -864,7 +939,7 @@ def _quadcoil_finish_nojit(state, solve_results, *, kkt_mode):
             None,
         )
         debug_info = {}
-    elif kkt_mode == 'special_conic':
+    elif adjoint_mode == 'special_conic':
         # Constrained KKT adjoint only.  When the primal status is not
         # solved / solved_inaccurate, zero the metric derivatives with
         # NaN via jnp.where (both branches of lax.cond must have the
@@ -888,19 +963,31 @@ def _quadcoil_finish_nojit(state, solve_results, *, kkt_mode):
         )
         ok = (status_code == 0) | (status_code == 1)
         dfdy = jnp.where(ok, dfdy, jnp.full_like(dfdy, jnp.nan))
-    elif kkt_mode in (None, 'auto'):
+    elif adjoint_mode == 'approx_at_exact':
+        status_code = solve_results['status_code']
+        if constrained_problem:
+            z_opt = _recovered_multipliers(clip_ineq=True)
+        else:
+            z_opt = jnp.zeros(0, dtype=x_opt.dtype)
+        stationarity_data = stationarity_kkt(
+            constrained=constrained_problem,
+            x_opt=x_opt,
+            z_opt=z_opt,
+            y_flat=y_flat,
+            f_g_ineq_h_eq_from_y=f_g_combined_from_y,
+            unravel_y=unravel_y,
+            flat_x_to_dofs=flat_x_to_dofs,
+            verbose=verbose,
+        )
+        all_values, dfdy, debug_info = adjoint_kkt(
+            f_metrics_flat, stationarity_data, y_flat, verbose,
+            jac_chunk_size=jac_chunk_size,
+        )
+        ok = (status_code == 0) | (status_code == 1)
+        dfdy = jnp.where(ok, dfdy, jnp.full_like(dfdy, jnp.nan))
+    elif adjoint_mode in (None, 'auto'):
         if solver == 'auglag-lbfgs':
-            z_ineq, z_eq = recover_multipliers(
-                x_opt, y_flat, f_g_ineq_h_eq_from_y, unravel_y, flat_x_to_dofs,
-            )
-            z_opt = jnp.concatenate([z_ineq, z_eq])
-
-            def f_g_combined_from_y(y_dict):
-                f_obj_i, g_ineq_i, h_eq_i, n_g_i, n_h_i, aux = f_g_ineq_h_eq_from_y(y_dict)
-                g_combined = lambda dofs: jnp.concatenate([g_ineq_i(dofs), h_eq_i(dofs)])
-                h_empty = lambda dofs: jnp.zeros(0)
-                return f_obj_i, g_combined, h_empty, n_g_i + n_h_i, 0, aux
-
+            z_opt = _recovered_multipliers(clip_ineq=False)
             f_g_for_kkt = f_g_combined_from_y
         elif solver in ('ipm', 'slsqp'):
             z_opt = solve_results.get('fin_z', jnp.zeros(0, dtype=x_opt.dtype))
@@ -927,7 +1014,7 @@ def _quadcoil_finish_nojit(state, solve_results, *, kkt_mode):
             jac_chunk_size=jac_chunk_size,
         )
     else:
-        raise ValueError(f'Unknown kkt_mode: {kkt_mode!r}')
+        raise ValueError(f'Unknown adjoint_mode: {adjoint_mode!r}')
 
     out_dict = {}
     offset = 0
@@ -1049,6 +1136,7 @@ def _quadcoil_pure_nojit(
         'ess_p': 2.,
     },
     value_only=False,
+    kkt_mode:str='approx',
     smoothing='approx',
     smoothing_params={'lse_epsilon': 1e-3},
     convex:bool=False,
@@ -1074,9 +1162,20 @@ def _quadcoil_pure_nojit(
             objective_name, constraint_name, constraint_type,
         )
     # Special detection overrides smoothing / merge_constraints.
+    # *_slack quantities need the epigraph form (aux dofs); smooth
+    # quadratic/linear problems keep smoothing=None.
+    has_slack = False
     if problem_class is not None:
-        smoothing = None
+        has_slack = problem_has_slack(objective_name, constraint_name)
+        smoothing = 'slack' if has_slack else None
         merge_constraints = False
+    if verbose > 0:
+        debug.print(
+            '----- Special problem detected -----\n'
+            f'problem_class={problem_class}\n'
+            f'has_slack={has_slack}\n'
+            f'smoothing (after override)={smoothing}\n'
+        )
 
     state = _quadcoil_prepare_nojit(
         nfp=nfp, stellsym=stellsym, plasma_mpol=plasma_mpol, plasma_ntor=plasma_ntor,
@@ -1127,64 +1226,65 @@ def _quadcoil_pure_nojit(
                 f=solve_results['fin_f'],
                 g=solve_results['fin_g'],
             )
-        return _quadcoil_finish_nojit(state, solve_results, kkt_mode='special')
+        return _quadcoil_finish_nojit(state, solve_results, adjoint_mode='special')
 
-    if problem_class == 'qp':
-        prob = canonicalize_qp(
-            state['f_precond'],
-            state['g_precond'],
-            state['x_flat_init'],
-            h_eq=state['h_precond'] if state['n_h'] > 0 else None,
-        )
-        cones = orthant_cones(prob.G.shape[0])
-        conic_opts = state['solver_options']
-        # Default QP backend is the JAX conic IPM.  'ipm' is kept as an
-        # alias of 'ipm_conic'.  Clarabel is the optional CPU fallback.
-        if special_backend in ('ipm_conic', 'ipm'):
-            solve_results = solve_conic_ipm(
-                prob, cones, opts=conic_opts, verbose=state['verbose'],
-            )
-        elif special_backend == 'clarabel':
-            solve_results = solve_conic_clarabel(
-                prob, cones, opts=conic_opts, verbose=state['verbose'],
-            )
-        else:
-            raise ValueError(
-                f"Unknown special_backend={special_backend!r}; "
-                "expected 'ipm_conic' (alias 'ipm') or 'clarabel'."
-            )
-        if state['verbose'] > 0:
-            debug.print(
-                '----- Special QP solver status -----\n'
-                'backend={be}\n'
-                'status_code={sc}\n'
-                'fin_f={f}\n'
-                'niter={ni}\n',
-                be=special_backend,
-                sc=solve_results['status_code'],
-                f=solve_results['fin_f'],
-                ni=solve_results['niter'],
-            )
-        return _quadcoil_finish_nojit(state, solve_results, kkt_mode='special_conic')
-
-    if problem_class == 'socp':
-        # ── Convex QCQP → SOCP via rotated cones ─────────────────────────
-        # Only scalar quadratic blocks are supported; array-valued
-        # quadratics fall back to the generic path below.
+    if problem_class in ('qp', 'socp'):
+        # ── Exact conic solve (ipm_conic), then kkt_mode-dependent adjoint ─
+        #
+        # value_only=True  → return the exact QP/SOCP solution.
+        # value_only=False → adjoint per kkt_mode (only matters for *_slack,
+        #                    where exact and approx differ): 'exact' on the
+        #                    slack problem, 'approx' on the approx problem at
+        #                    the exact Φ, 'polish' after an approx re-solve.
+        #
+        # Slack problems use structured canonicalization + t-elimination
+        # (ipm_conic) or densify → Clarabel.  Non-slack keep
+        # canonicalize_qp / canonicalize_socp.
         g_blocks = state['g_blocks']
-        has_array_quad = any(
-            ctype == 'quadratic' and n_rows != 1
-            for ctype, n_rows in g_blocks
-        )
-        if not has_array_quad:
-            prob, cones, dual_blocks = canonicalize_socp(
-                state['f_precond'],
-                state['g_precond'],
-                state['x_flat_init'],
-                g_blocks,
-                h_eq=state['h_precond'] if state['n_h'] > 0 else None,
+        conic_opts = state['solver_options']
+        h_eq = state['h_precond'] if state['n_h'] > 0 else None
+        dual_blocks = None
+        fall_through_generic = False
+
+        if has_slack:
+            # Epigraph form: x = (φ, t).
+            if special_backend not in ('ipm_conic', 'ipm', 'clarabel'):
+                raise ValueError(
+                    "Slack QP/SOCP requires special_backend='ipm_conic' "
+                    f"(alias 'ipm') or 'clarabel' (got {special_backend!r})."
+                )
+            has_array_quad = any(
+                ctype in ('quadratic', 'quadratic_slack') and n_rows != 1
+                for ctype, n_rows in g_blocks
             )
-            conic_opts = state['solver_options']
+            if has_array_quad:
+                fall_through_generic = True
+            else:
+                structured, cones, dual_blocks = canonicalize_conic_slack(
+                    state['f_precond'],
+                    state['g_precond'],
+                    state['x_flat_init'],
+                    state['n_phi'],
+                    g_blocks,
+                    h_eq=h_eq,
+                )
+                if special_backend in ('ipm_conic', 'ipm'):
+                    solve_results = solve_conic_ipm(
+                        structured, cones, opts=conic_opts,
+                        verbose=state['verbose'],
+                    )
+                else:
+                    # Clarabel: densify G_t once (CPU / pure_callback).
+                    solve_results = solve_conic_clarabel(
+                        densify_slack_problem(structured), cones,
+                        opts=conic_opts, verbose=state['verbose'],
+                    )
+        elif problem_class == 'qp':
+            prob = canonicalize_qp(
+                state['f_precond'], state['g_precond'],
+                state['x_flat_init'], h_eq=h_eq,
+            )
+            cones = orthant_cones(prob.G.shape[0])
             if special_backend in ('ipm_conic', 'ipm'):
                 solve_results = solve_conic_ipm(
                     prob, cones, opts=conic_opts, verbose=state['verbose'],
@@ -1198,39 +1298,243 @@ def _quadcoil_pure_nojit(
                     f"Unknown special_backend={special_backend!r}; "
                     "expected 'ipm_conic' (alias 'ipm') or 'clarabel'."
                 )
-
-            # Remap cone duals → original g-row multipliers.
-            # Orthant: one-to-one.  SOC: λ = z₀ + z_last.
-            z_conic = solve_results['fin_z']
-            z_parts = []
-            for block in dual_blocks:
-                if block[0] == 'l':
-                    _, start, n_rows = block
-                    z_parts.append(z_conic[start:start + n_rows])
-                else:
-                    _, start, dim = block
-                    z_parts.append(
-                        jnp.array([z_conic[start] + z_conic[start + dim - 1]])
+        else:
+            # Non-slack SOCP.
+            has_array_quad = any(
+                ctype == 'quadratic' and n_rows != 1
+                for ctype, n_rows in g_blocks
+            )
+            if has_array_quad:
+                fall_through_generic = True
+            else:
+                prob, cones, dual_blocks = canonicalize_socp(
+                    state['f_precond'], state['g_precond'],
+                    state['x_flat_init'], g_blocks, h_eq=h_eq,
+                )
+                if special_backend in ('ipm_conic', 'ipm'):
+                    solve_results = solve_conic_ipm(
+                        prob, cones, opts=conic_opts, verbose=state['verbose'],
                     )
-            solve_results = {
-                **solve_results,
-                'fin_z': jnp.concatenate(z_parts) if z_parts else jnp.zeros(0),
-                'fin_g': state['g_precond'](solve_results['fin_x']),
-            }
+                elif special_backend == 'clarabel':
+                    solve_results = solve_conic_clarabel(
+                        prob, cones, opts=conic_opts, verbose=state['verbose'],
+                    )
+                else:
+                    raise ValueError(
+                        f"Unknown special_backend={special_backend!r}; "
+                        "expected 'ipm_conic' (alias 'ipm') or 'clarabel'."
+                    )
+
+        if not fall_through_generic:
+            # Remap SOC duals → original g-row multipliers when needed.
+            if dual_blocks is not None and any(b[0] == 'q' for b in dual_blocks):
+                z_conic = solve_results['fin_z']
+                z_parts = []
+                for block in dual_blocks:
+                    if block[0] == 'l':
+                        _, start, n_rows = block
+                        z_parts.append(z_conic[start:start + n_rows])
+                    else:
+                        _, start, dim = block
+                        z_parts.append(
+                            jnp.array([
+                                z_conic[start] + z_conic[start + dim - 1]
+                            ])
+                        )
+                solve_results = {
+                    **solve_results,
+                    'fin_z': (
+                        jnp.concatenate(z_parts) if z_parts
+                        else jnp.zeros(0)
+                    ),
+                    'fin_g': state['g_precond'](solve_results['fin_x']),
+                }
+
             if state['verbose'] > 0:
                 debug.print(
-                    '----- Special SOCP solver status -----\n'
-                    'backend={be}\n'
+                    '----- Special {pc} solver status -----\n'
+                    'backend={be} has_slack={hs}\n'
+                    f'kkt_mode={kkt_mode}\n'
                     'status_code={sc}\n'
                     'fin_f={f}\n'
                     'niter={ni}\n',
+                    pc=problem_class,
                     be=special_backend,
+                    hs=has_slack,
                     sc=solve_results['status_code'],
                     f=solve_results['fin_f'],
                     ni=solve_results['niter'],
                 )
+
+            if state['value_only'] or (not has_slack) or kkt_mode == 'exact':
+                # value_only → metrics without grads.
+                # No slack → the approx and exact problems coincide.
+                # kkt_mode='exact' → exact-problem adjoints (special_conic).
+                return _quadcoil_finish_nojit(
+                    state, solve_results, adjoint_mode='special_conic',
+                )
+
+            # ── Approx problem at the exact Φ (kkt_mode='approx'/'polish') ─
+            # Recover Φ from the exact flat solution (drop aux / slacks).
+            # Exact stage used special_backend; polish uses the user's
+            # solver ('ipm' or 'auglag-lbfgs') on smoothing='approx'.
+            polish_solver = solver
+            if kkt_mode == 'polish' and polish_solver not in ('ipm', 'auglag-lbfgs'):
+                raise ValueError(
+                    "Special-path approx polish supports solver='ipm' or "
+                    f"'auglag-lbfgs' (got {polish_solver!r})."
+                )
+            phi_star = state['flat_x_to_dofs'](solve_results['fin_x'])['phi']
+            state_approx = _quadcoil_prepare_nojit(
+                nfp=nfp, stellsym=stellsym,
+                plasma_mpol=plasma_mpol, plasma_ntor=plasma_ntor,
+                plasma_dofs=plasma_dofs,
+                net_poloidal_current_amperes=net_poloidal_current_amperes,
+                net_toroidal_current_amperes=net_toroidal_current_amperes,
+                mpol=mpol, ntor=ntor,
+                quadpoints_phi=quadpoints_phi,
+                quadpoints_theta=quadpoints_theta,
+                phi_init=phi_star,
+                phi_init_with_nescoil=False,
+                phi_unit=state['phi_unit'],
+                plasma_stellsym=plasma_stellsym,
+                plasma_quadpoints_phi=plasma_quadpoints_phi,
+                plasma_quadpoints_theta=plasma_quadpoints_theta,
+                Bnormal_plasma=Bnormal_plasma,
+                surface_type=surface_type,
+                plasma_coil_distance=plasma_coil_distance,
+                winding_phi_interp=winding_phi_interp,
+                winding_theta_interp=winding_theta_interp,
+                winding_theta_rule_subsample=winding_theta_rule_subsample,
+                winding_lam_tikhonov=winding_lam_tikhonov,
+                winding_surface_mode=winding_surface_mode,
+                winding_theta_mode=winding_theta_mode,
+                winding_dofs=winding_dofs,
+                winding_stellsym=winding_stellsym,
+                winding_mpol=winding_mpol, winding_ntor=winding_ntor,
+                winding_quadpoints_phi=winding_quadpoints_phi,
+                winding_quadpoints_theta=winding_quadpoints_theta,
+                objective_name=objective_name,
+                objective_weight=objective_weight,
+                objective_unit=objective_unit,
+                constraint_name=constraint_name,
+                constraint_type=constraint_type,
+                constraint_unit=constraint_unit,
+                constraint_value=constraint_value,
+                metric_name=metric_name,
+                precond=precond,
+                precond_dims=precond_dims,
+                precond_options=precond_options,
+                value_only=False,
+                smoothing='approx',
+                smoothing_params=smoothing_params,
+                convex=convex,
+                export_winding_dofs=export_winding_dofs,
+                verbose=verbose,
+                merge_constraints=False,
+                solver=polish_solver,
+                solver_options=conic_opts,
+                lbfgs_memory=lbfgs_memory,
+                maxiter=maxiter,
+                maxiter_inner=maxiter_inner,
+                bs_chunk_size=bs_chunk_size,
+                jac_chunk_size=jac_chunk_size,
+            )
+            if kkt_mode == 'approx':
+                # Treat Φ* as a solution of the approx problem: duals are
+                # re-estimated inside finish; no polish solve.
+                solve_results_approx = {
+                    **solve_results,
+                    'fin_x': state_approx['x_flat_init'],
+                }
+                return _quadcoil_finish_nojit(
+                    state_approx, solve_results_approx,
+                    adjoint_mode='approx_at_exact',
+                )
+
+            polish_opts = dict(conic_opts) if conic_opts is not None else {}
+            polish_maxiter = (
+                state_approx['maxiter']
+                if state_approx['maxiter'] is not None
+                else (10000 if polish_solver == 'auglag-lbfgs' else 100)
+            )
+            polish_maxiter_inner = (
+                state_approx['maxiter_inner']
+                if state_approx['maxiter_inner'] is not None else 500
+            )
+            if polish_solver == 'ipm':
+                if state_approx['constrained']:
+                    polish_results = solve_constrained_ipm(
+                        x_init=state_approx['x_flat_init'],
+                        f_obj=state_approx['f_precond'],
+                        h_eq=state_approx['h_precond'],
+                        g_ineq=state_approx['g_precond'],
+                        maxiter=polish_maxiter,
+                        solver_options=polish_opts,
+                        verbose=state_approx['verbose'],
+                    )
+                else:
+                    polish_results = solve_unconstrained_ipm(
+                        init_params=state_approx['x_flat_init'],
+                        fun=state_approx['f_precond'],
+                        convex=state_approx['convex'],
+                        maxiter=polish_maxiter,
+                        solver_options=polish_opts,
+                        verbose=state_approx['verbose'],
+                    )
+            else:
+                # AugLag polish hot-start: estimate approx duals at Φ* and
+                # use a stiff penalty unless the user overrides via
+                # solver_options (polish_opts).
+                aug_opts = {
+                    **polish_opts,
+                    'c_init': polish_opts.get('c_init', 100.),
+                }
+                if state_approx['constrained']:
+                    mu_est, lam_est = estimate_multipliers(
+                        state_approx['x_flat_init'],
+                        state_approx['f_precond'],
+                        state_approx['g_precond'],
+                        state_approx['h_precond'],
+                    )
+                    aug_opts = {
+                        **aug_opts,
+                        'mu_init': polish_opts.get(
+                            'mu_init', jnp.maximum(mu_est, 0.),
+                        ),
+                        'lam_init': polish_opts.get('lam_init', lam_est),
+                    }
+                    polish_results = solve_constrained_auglag_lbfgs(
+                        x_init=state_approx['x_flat_init'],
+                        f_obj=state_approx['f_precond'],
+                        h_eq=state_approx['h_precond'],
+                        g_ineq=state_approx['g_precond'],
+                        convex=state_approx['convex'],
+                        maxiter=polish_maxiter,
+                        maxiter_inner=polish_maxiter_inner,
+                        solver_options=aug_opts,
+                        verbose=state_approx['verbose'],
+                        lbfgs_memory=state_approx['lbfgs_memory'],
+                    )
+                else:
+                    polish_results = solve_unconstrained_auglag_lbfgs(
+                        init_params=state_approx['x_flat_init'],
+                        fun=state_approx['f_precond'],
+                        convex=state_approx['convex'],
+                        maxiter=polish_maxiter,
+                        solver_options=aug_opts,
+                        verbose=state_approx['verbose'],
+                        lbfgs_memory=state_approx['lbfgs_memory'],
+                    )
+            if state['verbose'] > 0:
+                debug.print(
+                    '----- Approx {ps} polish done -----\n'
+                    'niter={ni}\n',
+                    ps=polish_solver,
+                    ni=polish_results.get('niter', -1),
+                )
             return _quadcoil_finish_nojit(
-                state, solve_results, kkt_mode='special_conic',
+                state_approx, polish_results, adjoint_mode='auto',
             )
         # else: array-valued quadratic → fall through to generic
 
@@ -1348,7 +1652,7 @@ def _quadcoil_pure_nojit(
         )
 
     # Generic path: finish selects KKT form from solver + constrained flag.
-    return _quadcoil_finish_nojit(state, solve_results, kkt_mode='auto')
+    return _quadcoil_finish_nojit(state, solve_results, adjoint_mode='auto')
 
 
 _quadcoil_pure = jit(_quadcoil_pure_nojit, static_argnames=QUADCOIL_STATIC_ARGNAMES)
@@ -1512,6 +1816,29 @@ def quadcoil(**kwargs):
         (Static) When ``True``, combines compatible constraint evaluations before solving.
     value_only : bool, optional, default=False
         (Static) When ``True``, skip gradient calculations.
+    kkt_mode : str, optional, default='approx'
+        (Static) How gradients are computed after an exact special QP/SOCP
+        solve of a problem containing ``*_slack`` quantities. One of:
+
+        - ``'exact'``: KKT adjoint of the exact (slack/epigraph) problem
+          using the conic duals. Can be slow, since the KKT system has one
+          row per slack constraint.
+        - ``'approx'``: treat the exact ``Φ*`` as a solution of the
+          ``smoothing='approx'`` problem, re-estimate its multipliers by
+          least squares, and take the approx-problem KKT adjoint. No extra
+          solve. Gradients are approximate since ``Φ*`` is not exactly
+          stationary for the approx problem.
+        - ``'polish'``: run an approx polish (``solver`` on
+          ``smoothing='approx'``, warm-started from ``Φ*``), then take the
+          approx-problem KKT adjoint at the polished solution. The returned
+          ``Φ`` is the polished one. For ``solver='auglag-lbfgs'`` polish,
+          defaults to ``c_init=100`` and least-squares estimates of
+          ``mu_init`` / ``lam_init`` at ``Φ*`` (override via
+          ``solver_options``).
+
+        Ignored when ``value_only=True``, for ``'qcqp_one'``, for the generic
+        path, and for special problems without ``*_slack`` quantities (the
+        exact and approx problems coincide; ``'exact'`` is used).
     verbose : int, optional, default=0
         (Static) Print general info when ``verbose==1``.
         Print inside the outer iteration loop, too, when ``verbose==2``.
@@ -1540,15 +1867,26 @@ def quadcoil(**kwargs):
         ``solver`` backend. Also applies when calling ``_quadcoil_pure``
         directly (DESC / ``io.jax``).
     special_backend : str, optional, default='ipm_conic'
-        (Static) Backend for the ``'qp'`` and ``'socp'`` special classes.
-        One of ``'ipm_conic'`` (default; dense conic Mehrotra in JAX;
-        alias ``'ipm'``) or ``'clarabel'`` (Clarabel on CPU via
-        ``jax.pure_callback`` / optional FFI).  Ignored for
-        ``'qcqp_one'`` and when ``enable_special`` is ``False``.
+        (Static) Backend for the ``'qp'`` and ``'socp'`` special classes
+        (no-slack and densified slack).  One of ``'ipm_conic'`` (default;
+        dense / structured conic Mehrotra in JAX; alias ``'ipm'``) or
+        ``'clarabel'`` (Clarabel on CPU via ``jax.pure_callback`` /
+        optional FFI; slack problems are densified first).  Ignored for
+        ``'qcqp_one'`` and when ``enable_special`` is ``False``.  When
+        ``value_only=False`` and ``kkt_mode='polish'``, the approx polish
+        stage uses ``solver`` (``'ipm'`` or ``'auglag-lbfgs'``), not
+        ``special_backend``.  AugLag polish also hot-starts duals /
+        ``c_init`` as described under ``kkt_mode``.
     '''
     enable_jitting = kwargs.pop('enable_jitting', True)
     kwargs.setdefault('enable_special', True)
     kwargs.setdefault('special_backend', 'ipm_conic')
+    kwargs.setdefault('kkt_mode', 'approx')
+    if kwargs['kkt_mode'] not in KKT_MODES:
+        raise ValueError(
+            f"kkt_mode must be one of {KKT_MODES}, "
+            f"got {kwargs['kkt_mode']!r}."
+        )
     quadcoil_impl = _quadcoil_pure if enable_jitting else _quadcoil_pure_nojit
     # Normalize metric_name before JIT: lists are unhashable static args.
     if 'metric_name' in kwargs:
